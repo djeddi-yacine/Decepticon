@@ -11,15 +11,44 @@
 #   make dev          Backend hot-reload (compose watch) — daily dev loop
 #   make help         List all targets
 
-COMPOSE       := docker compose
+# Container engine selection. Docker and Podman are both first-class; `auto`
+# uses Docker when present and falls back to Podman, so every target works on
+# a Docker-free host. Override explicitly with `make <target> ENGINE=podman`.
+#
+# Podman needs a Compose provider. Prefer the standalone `podman-compose`
+# binary: `podman compose` is only a wrapper and needs an external provider
+# (often docker-compose) installed anyway.
+ENGINE ?= auto
+ifeq ($(ENGINE),auto)
+  ifneq ($(shell command -v docker 2>/dev/null),)
+    ENGINE := docker
+  else ifneq ($(shell command -v podman 2>/dev/null),)
+    ENGINE := podman
+  else
+    ENGINE := docker
+  endif
+endif
+
+ifeq ($(ENGINE),podman)
+  ifeq ($(shell command -v podman-compose 2>/dev/null),)
+    COMPOSE := podman compose
+  else
+    COMPOSE := podman-compose
+  endif
+else ifeq ($(ENGINE),docker)
+  COMPOSE := docker compose
+else
+  $(error ENGINE=$(ENGINE) is not supported; use ENGINE=docker or ENGINE=podman)
+endif
+CONTAINER     := $(ENGINE)
 # Dev override is now opt-in via an explicit ``-f`` chain — the file was
 # renamed from ``docker-compose.override.yml`` to ``docker-compose.dev.yml``
-# so it no longer auto-merges into every ``docker compose`` invocation.
+# so it no longer auto-merges into every compose invocation.
 # The launcher-driven OSS stack uses ``$(COMPOSE)`` (base only); local-dev
 # targets that need the skills bind mount + workspace overlays chain
 # ``$(COMPOSE_DEV)``. Closes #214.
-COMPOSE_DEV   := docker compose -f docker-compose.yml -f docker-compose.dev.yml
-COMPOSE_WATCH := docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.watch.yml
+COMPOSE_DEV   := $(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml
+COMPOSE_WATCH := $(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.watch.yml
 PROFILES_ALL  := --profile cli --profile c2-sliver
 
 # Dogfood: isolated $DECEPTICON_HOME so the launcher can onboard, write .env,
@@ -29,6 +58,8 @@ PROFILES_ALL  := --profile cli --profile c2-sliver
 # back to the repo. workspace/ stays a real directory (engagement bind mount).
 DOGFOOD_HOME  := $(CURDIR)/.dogfood
 LAUNCHER_BIN  := clients/launcher/bin/decepticon
+# install-dev destination. Matches scripts/install.sh's ~/.local/bin choice.
+BIN_DIR       ?= $(HOME)/.local/bin
 
 # Match the launcher's explicit Compose project without interpolating the
 # environment-controlled stack/project name into Make's shell source.
@@ -37,7 +68,7 @@ define CLEAN_LAUNCHER_STACK
 	case "$$stack" in *[!a-z0-9-]* ) echo "invalid DECEPTICON_STACK_NAME: $$stack" >&2; exit 2;; esac; \
 	if [ -z "$$project" ]; then project="decepticon$${stack:+-$$stack}"; fi; \
 	case "$$project" in ""|[!a-z0-9]*|*[!a-z0-9_-]* ) echo "invalid DECEPTICON_COMPOSE_PROJECT: $$project" >&2; exit 2;; esac; \
-	docker compose -p "$$project" $(PROFILES_ALL) down --volumes --remove-orphans 2>/dev/null; true
+	$(COMPOSE) -p "$$project" $(PROFILES_ALL) down --volumes --remove-orphans 2>/dev/null; true
 endef
 
 # docker compose cannot expand ~ inside compose-file defaults, so resolve it
@@ -53,7 +84,7 @@ export CLAUDE_CREDENTIALS_VOLUME ?= $(shell test -f $(HOME)/.claude/.credentials
 export CODEX_AUTH_VOLUME ?= $(shell test -f $(HOME)/.codex/auth.json && echo $(HOME)/.codex/auth.json || echo /dev/null)
 
 .PHONY: help \
-        dogfood launcher smoke \
+        dogfood launcher smoke install-dev \
         dev cli-dev infra \
         quality quality-strict quality-cli test test-local lint lint-fix \
         ci-lint ci-test ci-test-coverage ci-test-coverage-report \
@@ -70,6 +101,7 @@ help:
 	@echo "  make dogfood      Full OSS UX (launcher → onboard → CLI) on local code"
 	@echo "  make smoke        Compose-only smoke (no launcher) — fast OSS-shape check"
 	@echo "  make launcher     Build the Go launcher binary ($(LAUNCHER_BIN))"
+	@echo "  make install-dev  Install this checkout's launcher as your daily decepticon"
 	@echo ""
 	@echo "Development (build the thing being released):"
 	@echo "  make dev          Backend hot-reload (compose watch)"
@@ -88,7 +120,7 @@ help:
 	@echo "  make lint-fix       Auto-fix Python lint + format"
 	@echo ""
 	@echo "Ops:"
-	@echo "  make status       docker compose ps"
+	@echo "  make status       compose ps"
 	@echo "  make logs [SVC=]  Follow logs (default: langgraph)"
 	@echo "  make health       KG + Neo4j"
 	@echo "  make clean        Full teardown (compose volumes + .dogfood/)"
@@ -129,6 +161,32 @@ launcher:
 		-ldflags '-X github.com/BitterSecurity/Decepticon/clients/launcher/cmd.version=dev' \
 		-o bin/decepticon
 
+## Install this checkout as your daily `decepticon` (dev-clone flow, NOT the
+## release installer). Mirrors scripts/install.sh's file set exactly:
+##   - binary   -> $(BIN_DIR)/decepticon (version=dev: skips auto-update AND
+##                 release config-sync, so the files below are what actually
+##                 runs — this target is their only sync path)
+##   - docker-compose.yml, .env.example, config/litellm.yaml -> $(DECEPTICON_HOME)
+## It NEVER touches $(DECEPTICON_HOME)/.env — your keys survive. No checksums,
+## no release channel, no systemd setup: the opscontrol unit is (re)written by
+## the launcher itself on the next `decepticon start`. After upgrading your
+## checkout, run `make install-dev` again, then `decepticon start`.
+## Windows: not covered — use scripts/install.ps1 for release installs.
+install-dev: launcher
+	@mkdir -p "$(BIN_DIR)" "$(DECEPTICON_HOME)/config"
+	@install -m 0755 "$(LAUNCHER_BIN)" "$(BIN_DIR)/decepticon"
+	@cp docker-compose.yml "$(DECEPTICON_HOME)/docker-compose.yml"
+	@cp .env.example "$(DECEPTICON_HOME)/.env.example"
+	@cp config/litellm.yaml "$(DECEPTICON_HOME)/config/litellm.yaml"
+	@systemctl --user try-restart decepticon-opscontrol.service 2>/dev/null || true
+	@echo "[install-dev] launcher -> $(BIN_DIR)/decepticon (version=dev)"
+	@echo "[install-dev] synced docker-compose.yml, .env.example, config/litellm.yaml -> $(DECEPTICON_HOME)"
+	@if [ ! -f "$(DECEPTICON_HOME)/.env" ]; then \
+		echo "[install-dev] no $(DECEPTICON_HOME)/.env yet — run 'decepticon onboard'"; \
+	else \
+		echo "[install-dev] .env untouched — run 'decepticon start' to apply"; \
+	fi
+
 ## Compose-only smoke (no launcher, no onboard wizard) — fastest possible
 ## release-shape check. Replicates only the launcher's compose Up step:
 ##   1. Down + purge volumes (parity with `decepticon remove`)
@@ -162,11 +220,10 @@ smoke:
 # ── OpenShell gateway (standing compute boundary) ────────────────
 ## Bring the stack up WITH the standing OpenShell gateway (profile: openshell),
 ## so the default `openshell` sandbox provider can admit engagements. Pick the
-## compute engine with ENGINE=:
-##   make openshell-up                 # ENGINE=docker (default; see threat note)
+## compute engine with ENGINE= (auto-detected: docker, else podman):
+##   make openshell-up                 # ENGINE=docker on a Docker host (see threat note)
 ##   make openshell-up ENGINE=podman   # rootless boundary (recommended)
 ## Full guide + trade-offs: docs/deploy/openshell-gateway.md
-ENGINE ?= docker
 .PHONY: openshell-up openshell-down
 openshell-up:
 ifeq ($(ENGINE),podman)
@@ -371,14 +428,14 @@ clean:
 ## release-verify runs. Locally built :dev images share almost no layers
 ## with the GHCR release images, so every release-verify cycle otherwise
 ## parks a full second copy (~10 GB for the sandbox alone) on disk. Safe
-## to run while a stack is up: docker rmi skips images still in use.
+## to run while a stack is up: the engine skips images still in use.
 .PHONY: clean-dev-images
 clean-dev-images:
-	@echo "[clean-dev-images] Removing :dev-tagged decepticon images..."
-	@docker images --format '{{.Repository}}:{{.Tag}}' \
+	@echo "[clean-dev-images] Removing :dev-tagged decepticon images ($(ENGINE))..."
+	@$(CONTAINER) images --format '{{.Repository}}:{{.Tag}}' \
 		| grep -E '^ghcr\.io/bittersecurity/decepticon-[a-z-]+:dev$$' \
-		| xargs -r -n1 docker rmi 2>/dev/null || true
-	@docker image prune -f
+		| xargs -r -n1 $(CONTAINER) rmi 2>/dev/null || true
+	@$(CONTAINER) image prune -f
 	@echo "[clean-dev-images] OK — run 'make dogfood' or 'make smoke' to rebuild :dev"
 
 # ── Internal idempotent helpers ──────────────────────────────────
@@ -398,7 +455,7 @@ node-install:
 ## valid OAuth access token (token TTL ~8h ≫ cycle duration ~30m).
 recreate-litellm:
 	@$(COMPOSE) up -d --no-build --force-recreate litellm
-	@docker exec decepticon$${DECEPTICON_STACK_NAME:+-$${DECEPTICON_STACK_NAME}}-litellm sh -c 'test -s /root/.claude/.credentials.json' \
+	@$(CONTAINER) exec decepticon$${DECEPTICON_STACK_NAME:+-$${DECEPTICON_STACK_NAME}}-litellm sh -c 'test -s /root/.claude/.credentials.json' \
 		&& echo "recreate-litellm: creds mount OK" \
 		|| (echo "recreate-litellm: creds mount EMPTY — onboard first" && exit 1)
 

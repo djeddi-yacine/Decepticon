@@ -185,7 +185,7 @@ func opencodeEnvValues(zenKey, goKey string) map[string]string {
 // machine is recognized — be it Windows, macOS, a Linux pentest distro,
 // or a Raspberry Pi) and the Docker readiness state, with OS-specific
 // remediation when something is missing. It never blocks: credentials
-// can be configured before Docker is sorted out.
+// can be configured before a container runtime is sorted out.
 func systemCheckGroup(sys platform.SystemInfo) *huh.Group {
 	var b strings.Builder
 
@@ -194,26 +194,13 @@ func systemCheckGroup(sys platform.SystemInfo) *huh.Group {
 		osLine += " · WSL2"
 	}
 	b.WriteString("OS       " + osLine + "\n")
-
-	docker := "not installed"
-	if sys.DockerInstalled {
-		docker = "installed"
-		if sys.DockerRunning {
-			docker += " · running"
-		} else {
-			docker += " · stopped"
-		}
-		if sys.ComposeAvailable {
-			docker += " · compose v2"
-		}
-	}
-	b.WriteString("Docker   " + docker + "\n\n")
+	b.WriteString("Runtime  " + sys.RuntimeLabel() + "\n\n")
 
 	if sys.Ready() {
 		b.WriteString("This system is ready to run Decepticon.")
 	} else {
-		b.WriteString(sys.DockerHint() + "\n")
-		b.WriteString("You can still configure credentials now and sort out Docker before launching.")
+		b.WriteString(sys.RuntimeHint() + "\n")
+		b.WriteString("You can still configure credentials now and sort out the container runtime before launching.")
 	}
 
 	return huh.NewGroup(

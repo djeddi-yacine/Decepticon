@@ -782,6 +782,29 @@ func Get(env map[string]string, key, fallback string) string {
 	return fallback
 }
 
+// ContainerRuntimeOverride returns the container runtime selected in the
+// installation's .env file, if any. The process environment always wins;
+// this only supplies the persisted default.
+func ContainerRuntimeOverride() string {
+	env, err := LoadEnv(EnvPath())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(env["DECEPTICON_CONTAINER_RUNTIME"])
+}
+
+// ApplyContainerRuntimeOverride exports the .env runtime selection unless
+// the operator already set one in the process environment. Call this before
+// runtime.Detect so a persisted choice survives across commands.
+func ApplyContainerRuntimeOverride() {
+	if strings.TrimSpace(os.Getenv("DECEPTICON_CONTAINER_RUNTIME")) != "" {
+		return
+	}
+	if value := ContainerRuntimeOverride(); value != "" {
+		_ = os.Setenv("DECEPTICON_CONTAINER_RUNTIME", value)
+	}
+}
+
 // MigrateActiveComposeProfiles comments out any active "COMPOSE_PROFILES="
 // line in the .env file.
 //

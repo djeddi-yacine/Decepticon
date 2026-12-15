@@ -75,9 +75,13 @@ The web workspace brings the terminal, browser, Ghidra, and BloodHound together 
 ## Install
 
 These commands install the current OSS release. The launcher starts the
-services on your machine with Docker Compose and opens the terminal CLI.
+services on your machine with Docker Compose or Podman Compose and opens the
+terminal CLI.
 
-**Prerequisites**: [Docker](https://docs.docker.com/get-docker/) and Docker Compose v2.
+**Prerequisites**: [Podman](https://podman.io/docs/installation) with
+`podman-compose` ≥ 1.6.0 (tested: Podman 6.2.1 + podman-compose 1.6.0), **or**
+[Docker](https://docs.docker.com/get-docker/) with Docker Compose v2. No Docker
+binary or daemon is needed on a Podman-only host.
 Supported on macOS (Apple Silicon + Intel), Linux (amd64 + arm64), and Windows (amd64 + arm64) — native via PowerShell or via WSL2 (Ubuntu / Kali).
 
 **macOS / Linux / WSL2**
@@ -201,7 +205,7 @@ Every Red engagement starts with an operator-approved target and RoE. Optional P
 
 **Interactive shells, actually.** Real offensive tools are interactive (`msfconsole`, `sliver-client`, `evil-winrm`). Decepticon runs every command inside persistent tmux sessions with automatic prompt detection — so when a tool drops into an interactive prompt, the agent sends follow-up commands without workarounds.
 
-**Hardened sandbox isolation.** All commands run inside a Kali Linux sandbox on a dedicated operational network (`sandbox-net`), separate from the management plane (`decepticon-net`). LangGraph drives the sandbox via the Docker socket. → **[Architecture](docs/architecture.md)**
+**Hardened sandbox isolation.** All commands run inside a Kali Linux sandbox on a dedicated operational network (`sandbox-net`), separate from the management plane (`decepticon-net`). LangGraph drives the sandbox via the container API socket (Docker or Podman). → **[Architecture](docs/architecture.md)**
 
 **Offense serves defense.** The planned [Offensive Vaccine](docs/offensive-vaccine.md) loop will turn findings into defense improvements through an attack → defend → verify cycle.
 

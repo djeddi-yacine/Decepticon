@@ -10,7 +10,7 @@
 # Environment variables:
 #   DECEPTICON_VERSION   — install a specific version (default: latest)
 #   DECEPTICON_HOME      — install directory (default: %USERPROFILE%\.decepticon)
-#   SKIP_PULL            — set to "true" to skip the Docker image pull
+#   SKIP_PULL            — set to "true" to skip the container image pull
 #   DECEPTICON_SKIP_VERIFY — set to "1" to opt out of checksum verification
 # ─────────────────────────────────────────────────────────────────────
 
@@ -29,25 +29,83 @@ function Write-Err     { param($m) Write-Host $m -ForegroundColor Red }
 
 function Test-Command { param($Name) [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
 
+# Resolved once in Invoke-Preflight and reused for the image pull. Podman is
+# supported without Docker: `podman machine` provides the engine on Windows.
+$script:ContainerRuntime = 'docker'
+$script:ComposeCmd = @('docker', 'compose')
+
+function Test-RuntimeUsable {
+    param($Name)
+    try {
+        & $Name info *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-Compose {
+    param([string[]]$ComposeArgs)
+    $exe = $script:ComposeCmd[0]
+    $prefix = @()
+    if ($script:ComposeCmd.Count -gt 1) {
+        $prefix = $script:ComposeCmd[1..($script:ComposeCmd.Count - 1)]
+    }
+    & $exe @prefix @ComposeArgs
+}
+
 # ── Pre-flight checks ────────────────────────────────────────────────
 function Invoke-Preflight {
-    if (-not (Test-Command 'docker')) {
-        Write-Err 'Error: Docker is required but not installed.'
-        Write-Info 'Install Docker Desktop: https://docs.docker.com/desktop/install/windows-install/'
+    $rt = $env:DECEPTICON_CONTAINER_RUNTIME
+    if (-not $rt) {
+        if ((Test-Command 'docker') -and (Test-RuntimeUsable 'docker')) {
+            $rt = 'docker'
+        } elseif ((Test-Command 'podman') -and (Test-RuntimeUsable 'podman')) {
+            $rt = 'podman'
+        } else {
+            Write-Err 'Error: no container runtime found.'
+            Write-Info 'Install Docker Desktop: https://docs.docker.com/desktop/install/windows-install/'
+            Write-Info 'or Podman Desktop: https://podman-desktop.io/ (no Docker required)'
+            exit 1
+        }
+    } elseif (-not (Test-Command $rt) -or -not (Test-RuntimeUsable $rt)) {
+        Write-Err "Error: DECEPTICON_CONTAINER_RUNTIME=$rt requested but unusable."
+        Write-Info "Start the engine (e.g. 'podman machine start' or Docker Desktop) and re-run."
         exit 1
     }
-    try { docker info *> $null } catch {
-        Write-Err 'Error: Docker daemon is not running.'
-        Write-Info 'Start Docker Desktop and re-run the installer.'
-        exit 1
-    }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Err 'Error: Docker daemon is not running. Start Docker Desktop and re-run.'
-        exit 1
-    }
-    try { docker compose version *> $null } catch {
-        Write-Err 'Error: Docker Compose v2 is required (bundled with Docker Desktop).'
-        exit 1
+    $script:ContainerRuntime = $rt
+    Write-Info "Container runtime: $rt"
+
+    if ($rt -eq 'docker') {
+        try { docker compose version *> $null } catch {
+            Write-Err 'Error: Docker Compose v2 is required (bundled with Docker Desktop).'
+            exit 1
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err 'Error: Docker Compose v2 is required (bundled with Docker Desktop).'
+            exit 1
+        }
+        $script:ComposeCmd = @('docker', 'compose')
+    } elseif ($rt -eq 'podman') {
+        # `podman compose` only wraps an external provider; prefer the
+        # standalone podman-compose binary so no Docker tooling is needed.
+        if (Test-Command 'podman-compose') {
+            $script:ComposeCmd = @('podman-compose')
+        } else {
+            try { podman compose version *> $null } catch {
+                Write-Err 'Error: podman is installed but no compose provider works.'
+                Write-Info 'Install podman-compose: https://github.com/containers/podman-compose'
+                exit 1
+            }
+            if ($LASTEXITCODE -ne 0) {
+                Write-Err 'Error: podman is installed but no compose provider works.'
+                Write-Info 'Install podman-compose: https://github.com/containers/podman-compose'
+                exit 1
+            }
+            $script:ComposeCmd = @('podman', 'compose')
+        }
+    } else {
+        $script:ComposeCmd = @($rt, 'compose')
     }
 }
 
@@ -186,14 +244,14 @@ function Main {
         Write-Info "PATH already includes $binDir"
     }
 
-    # ── Docker images ────────────────────────────────────────────────
+    # ── Container images ─────────────────────────────────────────────
     if ($env:SKIP_PULL -ne 'true') {
         Write-Host ''
-        Write-Info 'Pulling Docker images (this may take a few minutes)...'
+        Write-Info "Pulling container images with $($script:ComposeCmd -join ' ') (this may take a few minutes)..."
         Push-Location $installDir
         $env:DECEPTICON_VERSION = $version
         $env:DECEPTICON_HOME    = $installDir
-        try { docker compose --profile cli pull } catch { Write-Warn 'Warning: failed to pull some images - run "decepticon update" later.' }
+        try { Invoke-Compose @('--profile', 'cli', 'pull') } catch { Write-Warn 'Warning: failed to pull some images - run "decepticon update" later.' }
         Pop-Location
     }
 

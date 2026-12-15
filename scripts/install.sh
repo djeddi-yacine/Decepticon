@@ -12,7 +12,7 @@
 #   DECEPTICON_STABLE_SOAK_DAYS — stable soak window (default: 7)
 #   VERSION              — Install a specific version (overrides CHANNEL)
 #   DECEPTICON_HOME      — Install directory (default: ~/.decepticon)
-#   SKIP_PULL            — Skip Docker image pull (default: false)
+#   SKIP_PULL            — Skip container image pull (default: false)
 # ─────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -53,6 +53,12 @@ warn()    { echo -e "${YELLOW}$*${NC}"; }
 error()   { echo -e "${RED}$*${NC}" >&2; }
 
 # ── Pre-flight checks ────────────────────────────────────────────
+# Resolved once in preflight() and reused by every later compose call.
+# Docker and Podman are both first-class: a Podman-only host never needs a
+# Docker binary or daemon.
+CONTAINER_RUNTIME=""
+COMPOSE_CMD=()
+
 preflight() {
     # curl
     if ! command -v curl >/dev/null 2>&1; then
@@ -60,9 +66,9 @@ preflight() {
         exit 1
     fi
 
-    # Container runtime — Docker (preferred) OR Podman 4.4+ (compose v2
-    # compatible). Honor explicit DECEPTICON_CONTAINER_RUNTIME override
-    # if the user is on a non-default setup (e.g. nerdctl, Rancher Desktop).
+    # Container runtime — Docker OR Podman. Honor explicit
+    # DECEPTICON_CONTAINER_RUNTIME override if the user is on a non-default
+    # setup (e.g. nerdctl, Rancher Desktop).
     local rt="${DECEPTICON_CONTAINER_RUNTIME:-}"
     if [[ -z "$rt" ]]; then
         if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -72,8 +78,8 @@ preflight() {
         else
             error "Error: no container runtime found."
             echo -e "${DIM}Install one of:${NC}"
+            echo -e "${DIM}  Podman:  ${NC}https://podman.io/docs/installation (no Docker required)"
             echo -e "${DIM}  Docker:  ${NC}https://docs.docker.com/get-docker/"
-            echo -e "${DIM}  Podman:  ${NC}https://podman.io/docs/installation"
             echo -e "${DIM}  …or set DECEPTICON_CONTAINER_RUNTIME=nerdctl${NC}"
             exit 1
         fi
@@ -81,11 +87,14 @@ preflight() {
         error "Error: DECEPTICON_CONTAINER_RUNTIME=$rt requested but unusable."
         exit 1
     fi
+    CONTAINER_RUNTIME="$rt"
     info "Container runtime: $rt"
 
-    # Compose v2 — required for the multi-file `docker compose up --wait`
-    # pattern. Docker Desktop ships it; Podman 4.4+ ships `podman compose`
-    # built-in (fallback: the podman-compose Python wrapper).
+    # Compose provider — the stack needs `up --wait`, `config`, `exec`.
+    # Docker ships the v2 plugin with the engine. `podman compose` is only a
+    # wrapper around an external provider, so prefer the standalone
+    # `podman-compose` binary: it keeps a Docker-free host free of
+    # docker-compose too.
     if [[ "$rt" == "docker" ]]; then
         if ! docker compose version >/dev/null 2>&1; then
             error "Error: Docker Compose v2 is required."
@@ -93,12 +102,24 @@ preflight() {
             echo -e "${DIM}For Linux: ${NC}https://docs.docker.com/compose/install/linux/"
             exit 1
         fi
+        COMPOSE_CMD=(docker compose)
     elif [[ "$rt" == "podman" ]]; then
-        if ! podman compose --help >/dev/null 2>&1 \
-            && ! command -v podman-compose >/dev/null 2>&1; then
-            error "Error: 'podman compose' (Podman 4.4+) or 'podman-compose' is required."
-            echo -e "${DIM}Install: ${NC}https://github.com/containers/podman-compose"
+        if command -v podman-compose >/dev/null 2>&1 && podman-compose version >/dev/null 2>&1; then
+            COMPOSE_CMD=(podman-compose)
+            info "Compose provider: podman-compose"
+        elif podman compose version >/dev/null 2>&1; then
+            COMPOSE_CMD=(podman compose)
+            info "Compose provider: podman compose"
+        else
+            error "Error: podman is installed but no compose provider works."
+            echo -e "${DIM}Install podman-compose (recommended; no Docker tooling):${NC}"
+            echo -e "${DIM}  https://github.com/containers/podman-compose${NC}"
             exit 1
+        fi
+    else
+        COMPOSE_CMD=("$rt" compose)
+        if ! "$rt" compose version >/dev/null 2>&1; then
+            warn "Warning: '$rt compose version' failed; the stack needs a Compose v2-compatible provider."
         fi
     fi
 
@@ -244,6 +265,12 @@ download_files() {
         # value is preserved (the user's prior choice wins).
         if ! grep -q "^DECEPTICON_CHANNEL=" "$install_dir/.env" 2>/dev/null; then
             echo "DECEPTICON_CHANNEL=$CHANNEL" >> "$install_dir/.env"
+        fi
+        # Remember a non-Docker runtime so the launcher does not have to
+        # re-detect (and cannot drift to a Docker binary installed later).
+        if [[ "$CONTAINER_RUNTIME" != "docker" ]] \
+            && ! grep -q "^DECEPTICON_CONTAINER_RUNTIME=" "$install_dir/.env" 2>/dev/null; then
+            echo "DECEPTICON_CONTAINER_RUNTIME=$CONTAINER_RUNTIME" >> "$install_dir/.env"
         fi
         info ".env already exists, preserving your configuration."
     else
@@ -475,24 +502,24 @@ setup_path() {
     esac
 }
 
-# ── Pull Docker images ────────────────────────────────────────────
+# ── Pull container images ─────────────────────────────────────────
 pull_images() {
     local install_dir="$1"
 
     if [[ "${SKIP_PULL:-}" == "true" ]]; then
-        info "Skipping Docker image pull (SKIP_PULL=true)."
+        info "Skipping container image pull (SKIP_PULL=true)."
         return
     fi
 
     echo ""
-    info "Pulling Docker images (this may take a few minutes)..."
+    info "Pulling container images with ${COMPOSE_CMD[*]} (this may take a few minutes)..."
     # No --env-file: .env doesn't exist yet (onboard hasn't run). All
     # ${VAR} interpolations in docker-compose.yml have :-defaults, and we
     # inject DECEPTICON_VERSION/HOME explicitly so the image tags resolve.
     (cd "$install_dir" && \
         DECEPTICON_VERSION="$DECEPTICON_VERSION" \
         DECEPTICON_HOME="$install_dir" \
-        docker compose --profile cli pull) || {
+        "${COMPOSE_CMD[@]}" --profile cli pull) || {
         warn "Warning: Failed to pull some images."
         info "You can pull them manually later: decepticon update"
     }

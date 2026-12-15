@@ -35,15 +35,27 @@ var podmanTOML string
 // dataPlaceholder is replaced in the templates with the resolved data dir.
 const dataPlaceholder = "@DATA@"
 
-// PrepareGateway resolves the compute engine from rt, renders the gateway
-// TOML into DECEPTICON_HOME, creates the data dir when the launcher owns it,
-// and exports the OPENSHELL_* env the compose `openshell` profile consumes.
+// GatewayPlan is the resolved OpenShell gateway layout for one runtime: the
+// rendered gateway TOML, where it belongs, and the exact environment the
+// compose `openshell` profile interpolates.
+type GatewayPlan struct {
+	Engine   string // "podman" or "docker"
+	DataDir  string
+	TOMLPath string
+	TOML     string // rendered content for TOMLPath
+	Env      map[string]string
+}
+
+// PlanGateway resolves the compute engine from rt and computes the gateway
+// layout and OPENSHELL_* env without touching the filesystem or the process
+// environment. It errors when the podman engine is selected but no Podman API
+// socket is reachable.
 //
-// It returns the compose profile to activate ("openshell") and a short human
-// label for the boundary banner. The caller must call this BEFORE compose up
-// so the exported env reaches the compose subprocess (ComposeCommandEnv
-// forwards os.Environ()).
-func PrepareGateway(home string, rt runtime.Runtime) (profile, label string, err error) {
+// The opscontrol daemon reuses this to derive the same env the launcher
+// exports during `decepticon start`: the daemon's systemd unit does not
+// inherit the launcher's os.Setenv calls, so without this the daemon's
+// compose calls interpolate the in-file Docker defaults on a Podman host.
+func PlanGateway(home string, rt runtime.Runtime) (GatewayPlan, error) {
 	engine := "docker"
 	if rt.Name == "podman" {
 		engine = "podman"
@@ -64,12 +76,9 @@ func PrepareGateway(home string, rt runtime.Runtime) (profile, label string, err
 		// User-writable: the gateway runs keep-id as this user and must
 		// own the JWT keys + supervisor binary it extracts here.
 		dataDir = filepath.Join(home, "openshell")
-		if mkErr := os.MkdirAll(filepath.Join(dataDir, "tls"), 0o700); mkErr != nil {
-			return "", "", fmt.Errorf("create openshell data dir: %w", mkErr)
-		}
 		sock = podmanSocket(rt)
 		if sock == "" {
-			return "", "", fmt.Errorf("podman runtime selected but no Podman API socket found (start podman.socket)")
+			return GatewayPlan{}, fmt.Errorf("podman runtime selected but no Podman API socket found (start podman.socket)")
 		}
 		userns = "keep-id"
 		user = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
@@ -86,33 +95,61 @@ func PrepareGateway(home string, rt runtime.Runtime) (profile, label string, err
 		endpoint = "host.docker.internal:8080"
 	}
 
-	// Render + write the TOML to a user-writable path in DECEPTICON_HOME
-	// (the FILE lives here; the JWT/data paths inside point at dataDir).
+	// Render the TOML (the FILE lives in DECEPTICON_HOME; the JWT/data
+	// paths inside point at dataDir).
 	rendered := strings.ReplaceAll(tmpl, dataPlaceholder, dataDir)
 	tomlPath := filepath.Join(home, "openshell-gateway.toml")
-	if wErr := os.WriteFile(tomlPath, []byte(rendered), 0o600); wErr != nil {
-		return "", "", fmt.Errorf("write gateway toml: %w", wErr)
-	}
 
 	podmanSock := ""
 	if engine == "podman" {
 		podmanSock = sock
 	}
-	for k, v := range map[string]string{
-		"DECEPTICON_OPENSHELL_ENDPOINT": endpoint,
-		"OPENSHELL_COMPUTE_SOCK":        sock,
-		"OPENSHELL_PODMAN_SOCKET":       podmanSock,
-		"OPENSHELL_GATEWAY_TOML":        tomlPath,
-		"OPENSHELL_GATEWAY_USER":        user,
-		"OPENSHELL_GATEWAY_USERNS":      userns,
-		"OPENSHELL_DATA_DIR":            dataDir,
-	} {
+	return GatewayPlan{
+		Engine:   engine,
+		DataDir:  dataDir,
+		TOMLPath: tomlPath,
+		TOML:     rendered,
+		Env: map[string]string{
+			"DECEPTICON_OPENSHELL_ENDPOINT": endpoint,
+			"OPENSHELL_COMPUTE_SOCK":        sock,
+			"OPENSHELL_PODMAN_SOCKET":       podmanSock,
+			"OPENSHELL_GATEWAY_TOML":        tomlPath,
+			"OPENSHELL_GATEWAY_USER":        user,
+			"OPENSHELL_GATEWAY_USERNS":      userns,
+			"OPENSHELL_DATA_DIR":            dataDir,
+		},
+	}, nil
+}
+
+// PrepareGateway renders + writes the gateway TOML into DECEPTICON_HOME,
+// creates the data dir when the launcher owns it, and exports the
+// OPENSHELL_* env the compose `openshell` profile consumes.
+//
+// It returns the compose profile to activate ("openshell") and a short human
+// label for the boundary banner. The caller must call this BEFORE compose up
+// so the exported env reaches the compose subprocess (ComposeCommandEnv
+// forwards os.Environ()).
+func PrepareGateway(home string, rt runtime.Runtime) (profile, label string, err error) {
+	plan, err := PlanGateway(home, rt)
+	if err != nil {
+		return "", "", err
+	}
+
+	if plan.Engine == "podman" {
+		if mkErr := os.MkdirAll(filepath.Join(plan.DataDir, "tls"), 0o700); mkErr != nil {
+			return "", "", fmt.Errorf("create openshell data dir: %w", mkErr)
+		}
+	}
+	if wErr := os.WriteFile(plan.TOMLPath, []byte(plan.TOML), 0o600); wErr != nil {
+		return "", "", fmt.Errorf("write gateway toml: %w", wErr)
+	}
+	for k, v := range plan.Env {
 		if sErr := os.Setenv(k, v); sErr != nil {
 			return "", "", fmt.Errorf("set %s: %w", k, sErr)
 		}
 	}
 
-	if engine == "podman" {
+	if plan.Engine == "podman" {
 		label = "Podman rootless (recommended)"
 	} else {
 		label = "Docker"

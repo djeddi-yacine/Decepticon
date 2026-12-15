@@ -27,6 +27,7 @@ import (
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/migrate"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/openshell"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/platform"
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/starprompt"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/ui"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/updater"
@@ -244,19 +245,27 @@ func runStartMode(cmd *cobra.Command, args []string, existingEngagement string, 
 		os.Unsetenv("DECEPTICON_DESKTOP_API_KEY")
 	}
 
-	ui.Info("[2/5] Check · verifying Docker and Compose")
-	// Verify Docker is available
-	if _, err := exec.LookPath("docker"); err != nil {
-		return fmt.Errorf("Docker is not installed or not in PATH. Install from https://docs.docker.com/get-docker/")
+	ui.Info("[2/5] Check · verifying container runtime and Compose")
+	// Verify a supported container runtime is reachable. Detection is
+	// runtime-neutral: Docker, Podman (podman-compose), and nerdctl all
+	// satisfy the stack; no Docker binary or daemon is required on a
+	// Podman-only host.
+	config.ApplyContainerRuntimeOverride()
+	containerRuntime, err := containerruntime.Detect()
+	if err != nil {
+		return fmt.Errorf("no usable container runtime: %w\nInstall Podman with podman-compose (https://podman.io/docs/installation) or Docker Engine with Compose v2 (https://docs.docker.com/get-docker/)", err)
 	}
-	// Verify Docker Compose V2
+	composeBin, composePrefix := containerRuntime.ComposeCommand()
+	versionArgs := append(append([]string{}, composePrefix...), "version")
+	// Verify the compose provider responds.
 	if err := checkComposeVersion(cmd.Context(), func(ctx context.Context) ([]byte, error) {
-		return exec.CommandContext(ctx, "docker", "compose", "version").CombinedOutput()
+		return exec.CommandContext(ctx, composeBin, versionArgs...).CombinedOutput()
 	}); errors.Is(err, errComposeProbeTimeout) {
-		ui.Info("Docker Compose version discovery is slow; checking the actual startup command.")
+		ui.Info("Compose version discovery is slow; checking the actual startup command.")
 	} else if err != nil {
 		return err
 	}
+	ui.Info("Container runtime · " + containerRuntime.String())
 
 	// Warn — don't block — if Ollama is selected but the URL doesn't
 	// reach a running server. We translate ``host.docker.internal`` to
@@ -427,7 +436,7 @@ func runStartMode(cmd *cobra.Command, args []string, existingEngagement string, 
 	}
 
 	// 5. Start services
-	c := compose.New()
+	c := compose.NewWithRuntime(containerRuntime)
 	if desktopRuntime != nil {
 		overlay, err := writeDesktopRuntimeOverlay(home, desktopRuntime)
 		if err != nil {
@@ -533,11 +542,16 @@ func runStartMode(cmd *cobra.Command, args []string, existingEngagement string, 
 	ui.Info("[5/5] Connect · launching the conversation")
 
 	cliEnv := map[string]string{
-		"DECEPTICON_VERSION":        version,
 		"DECEPTICON_ASSISTANT_ID":   choice.AssistantID,
 		"DECEPTICON_RUN_MODE":       choice.Mode,
 		"DECEPTICON_ENGAGEMENT":     choice.Engagement,
 		"DECEPTICON_WORKSPACE_PATH": "/workspace",
+	}
+	// Omitted for local-only tags ("dev"): compose applies `run -e` to image
+	// interpolation, so it would resolve every service to :dev. See
+	// compose.CliEnvVersion.
+	if v := compose.CliEnvVersion(version); v != "" {
+		cliEnv["DECEPTICON_VERSION"] = v
 	}
 	for _, key := range []string{"DECEPTICON_TUI", "DECEPTICON_MOUSE"} {
 		if value := config.Get(env, key, ""); value != "" {

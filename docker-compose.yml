@@ -9,6 +9,21 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+# Podman-specific Compose settings (ignored by Docker Compose).
+#
+# podman-compose 1.x defaults to `in_pod: true`, which creates a shared
+# `pod_<project>` network namespace for EVERY service. That silently breaks
+# this file's isolation model: the two-network split (decepticon-net vs
+# sandbox-net) collapses into one namespace, and `network_mode: none|host`
+# is ignored because the container joins the pod instead. Setting
+# `in_pod: false` restores per-service network attachment and keeps the
+# sandbox boundary intact.
+#
+# Tested with podman 6.2.1 / podman-compose 1.6.0 (the documented minimum
+# is podman-compose 1.0.6, which introduced this key).
+x-podman:
+  in_pod: false
+
 services:
   # LiteLLM Proxy — LLM API Gateway
   # Handles model routing, authentication, usage tracking, billing
@@ -546,6 +561,12 @@ services:
   # authorized time window, once the window opens (docs/security/roe-machine-enforcement.md).
   time-window-resumer:
     image: ghcr.io/bittersecurity/decepticon-langgraph:${DECEPTICON_VERSION:-latest}
+    # Opt-in: the CLI subcommand ships with the source release, so an install
+    # whose image predates it (git-clone installs, partial updates) would exit 2
+    # and restart forever under `unless-stopped` — a measured full core of CPU
+    # for a sidecar nobody uses. Enable with `--profile time-window`.
+    profiles:
+      - time-window
     command: ["python", "-m", "decepticon.cli", "time-window-resume", "--watch", "--url", "http://langgraph:2024"]
     environment:
       - DECEPTICON_SKIP_BOOT=1
@@ -566,14 +587,20 @@ services:
     container_name: decepticon${DECEPTICON_STACK_NAME:+-${DECEPTICON_STACK_NAME}}-cli
     stdin_open: true
     tty: true
-    # `/blue` slash command: the CLI shells out to `docker compose` for the
-    # local Blue sensor against the host docker daemon. To do that it
-    # needs (a) the docker.sock so commands reach the host daemon and
-    # (b) the on-host Decepticon home mounted at a known in-container path
-    # so `--env-file` resolves.
+    # `/blue` slash command: the CLI shells out to a Docker API client for
+    # the local Blue sensor against the host container daemon. To do that it
+    # needs (a) the daemon socket mounted at the conventional
+    # /var/run/docker.sock path so the image's docker CLI works unchanged
+    # and (b) the on-host Decepticon home mounted at a known in-container
+    # path so `--env-file` resolves.
+    #
+    # The launcher exports DECEPTICON_CONTAINER_SOCKET: /var/run/docker.sock
+    # on Docker, the rootless Podman API socket on Podman (Docker-compatible
+    # API, so the same client works), and /dev/null when no Podman socket is
+    # running (`systemctl --user enable --now podman.socket` enables /blue).
     #
     # OSS scope: user == host owner. Multi-tenant deployments never
-    # expose the docker socket to a tenant CLI — those deployments
+    # expose the daemon socket to a tenant CLI — those deployments
     # override this service's volumes via a compose overlay.
     environment:
       - DECEPTICON_RUNTIME_ENGAGEMENT=${DECEPTICON_RUNTIME_ENGAGEMENT:-}
@@ -591,7 +618,7 @@ services:
       - DECEPTICON_COMPOSE_ENV_FILE=/decepticon-home/.env
       - DECEPTICON_COMPOSE_PROJECT=decepticon${DECEPTICON_STACK_NAME:+-${DECEPTICON_STACK_NAME}}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DECEPTICON_CONTAINER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - ${DECEPTICON_HOME:-~/.decepticon}:/decepticon-home
       - ${DECEPTICON_ENGAGEMENT_WORKSPACE:-${DECEPTICON_HOME:-~/.decepticon}/workspace}:/workspace
     # Do NOT override WORKDIR — the cli image's entrypoint is

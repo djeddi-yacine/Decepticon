@@ -14,7 +14,7 @@ Contributions are welcome — whether you're a security researcher, AI engineer,
 
 ## Development Setup
 
-**Prerequisites**: Docker, Docker Compose v2, and [uv](https://docs.astral.sh/uv/) (for Python tooling locally).
+**Prerequisites**: Podman with `podman-compose` (or Docker Engine with Compose v2), and [uv](https://docs.astral.sh/uv/) (for Python tooling locally). Every `make` target auto-detects the engine (`ENGINE=auto`); override with `make dev ENGINE=podman`.
 
 ```bash
 git clone https://github.com/BitterSecurity/Decepticon.git

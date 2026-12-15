@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -89,4 +90,154 @@ func TestPodmanSocket_ReturnsEmptyWhenNothingExists(t *testing.T) {
 	// On runners without Podman it should be empty; on dev workstations
 	// with Podman installed the test simply confirms we don't panic.
 	_ = got
+}
+
+func TestComposeCommand_DefaultsToDockerShape(t *testing.T) {
+	bin, prefix := (Runtime{}).ComposeCommand()
+	if bin != "docker" {
+		t.Errorf("zero-value ComposeCommand bin = %q, want docker", bin)
+	}
+	if len(prefix) != 1 || prefix[0] != "compose" {
+		t.Errorf("zero-value ComposeCommand prefix = %v, want [compose]", prefix)
+	}
+}
+
+func TestComposeCommand_PodmanComposeHasNoComposePrefix(t *testing.T) {
+	r := Runtime{Name: "podman", Bin: "/usr/bin/podman-compose", ComposeArgs: []string{}, EngineBin: "/usr/bin/podman"}
+	bin, prefix := r.ComposeCommand()
+	if bin != "/usr/bin/podman-compose" {
+		t.Errorf("bin = %q, want podman-compose", bin)
+	}
+	if len(prefix) != 0 {
+		t.Errorf("prefix = %v, want empty (non-nil) for standalone podman-compose", prefix)
+	}
+	if got := r.ComposePrefix(); got == nil || len(got) != 0 {
+		t.Errorf("ComposePrefix() = %v, want non-nil empty", got)
+	}
+	if got := r.ContainerBin(); got != "/usr/bin/podman" {
+		t.Errorf("ContainerBin() = %q, want the podman engine, not the compose provider", got)
+	}
+}
+
+// TestDetectPodmanPrefersStandaloneProvider pins the Docker-free contract:
+// when `podman` and `podman-compose` are both on PATH, detection picks the
+// standalone provider so no docker-compose shim is ever needed.
+func TestDetectPodmanPrefersStandaloneProvider(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBin(t, dir, "podman", `#!/bin/sh
+case "$1" in
+  info) echo "true" ;;
+  version) echo "6.2.1" ;;
+  compose) echo "compose provider must not be consulted when podman-compose exists" >&2; exit 1 ;;
+esac
+exit 0
+`)
+	writeFakeBin(t, dir, "podman-compose", "#!/bin/sh\nexit 0\n")
+
+	t.Setenv("PATH", dir)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("DECEPTICON_CONTAINER_RUNTIME", "")
+
+	rt, err := Detect()
+	if err != nil {
+		t.Fatalf("Detect(): %v", err)
+	}
+	if rt.Name != "podman" {
+		t.Fatalf("Name = %q, want podman", rt.Name)
+	}
+	if rt.Bin != dir+"/podman-compose" {
+		t.Errorf("Bin = %q, want the standalone podman-compose provider", rt.Bin)
+	}
+	if rt.ComposeArgs == nil || len(rt.ComposeArgs) != 0 {
+		t.Errorf("ComposeArgs = %#v, want non-nil empty", rt.ComposeArgs)
+	}
+	if rt.EngineBin != dir+"/podman" {
+		t.Errorf("EngineBin = %q, want the podman engine", rt.EngineBin)
+	}
+}
+
+// TestDetectPodmanFallsBackToWorkingWrapper checks the second path: no
+// standalone provider, but `podman compose version` actually reaches one.
+func TestDetectPodmanFallsBackToWorkingWrapper(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBin(t, dir, "podman", `#!/bin/sh
+case "$1" in
+  info) echo "true" ;;
+  version) echo "6.2.1" ;;
+  compose) exit 0 ;;
+esac
+exit 0
+`)
+
+	t.Setenv("PATH", dir)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("DECEPTICON_CONTAINER_RUNTIME", "")
+
+	rt, err := Detect()
+	if err != nil {
+		t.Fatalf("Detect(): %v", err)
+	}
+	if rt.Bin != dir+"/podman" {
+		t.Errorf("Bin = %q, want the podman wrapper", rt.Bin)
+	}
+	if len(rt.ComposeArgs) != 1 || rt.ComposeArgs[0] != "compose" {
+		t.Errorf("ComposeArgs = %#v, want [compose]", rt.ComposeArgs)
+	}
+}
+
+// TestDetectPodmanRejectsMissingProvider covers the false positive that
+// shipped before: `podman compose --help` exits 0 with no provider, so it
+// is not a readiness probe. A podman install with neither provider must
+// fail loudly instead of surfacing a cryptic error at compose time.
+func TestDetectPodmanRejectsMissingProvider(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeBin(t, dir, "podman", `#!/bin/sh
+case "$1" in
+  info) echo "true" ;;
+  version) echo "6.2.1" ;;
+  compose)
+    if [ "$2" = "--help" ]; then exit 0; fi
+    echo "docker-compose or podman-compose is required" >&2
+    exit 1 ;;
+esac
+exit 0
+`)
+
+	t.Setenv("PATH", dir)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("DECEPTICON_CONTAINER_RUNTIME", "")
+
+	_, err := Detect()
+	if err == nil {
+		t.Fatal("Detect() accepted podman with no reachable compose provider")
+	}
+	if !strings.Contains(err.Error(), "podman-compose") {
+		t.Errorf("error = %v, want install guidance naming podman-compose", err)
+	}
+}
+
+func TestContainerSocket(t *testing.T) {
+	cases := []struct {
+		name string
+		rt   Runtime
+		want string
+	}{
+		{"docker default", Runtime{Name: "docker"}, "/var/run/docker.sock"},
+		{"podman socket", Runtime{Name: "podman", DockerHost: "unix:///run/user/1000/podman/podman.sock"}, "/run/user/1000/podman/podman.sock"},
+		{"podman without socket", Runtime{Name: "podman"}, "/dev/null"},
+		{"nerdctl", Runtime{Name: "nerdctl"}, "/dev/null"},
+	}
+	for _, tc := range cases {
+		if got := tc.rt.ContainerSocket(); got != tc.want {
+			t.Errorf("%s: ContainerSocket() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func writeFakeBin(t *testing.T, dir, name, script string) {
+	t.Helper()
+	path := dir + "/" + name
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
 }

@@ -4,6 +4,11 @@ The Makefile is for **local development and pre-release verification**. Build ta
 
 Run `make help` for a quick summary. Full reference below.
 
+Every compose target picks the engine automatically: `ENGINE=auto` (the
+default) uses Docker when it is installed and Podman otherwise. Override with
+`make <target> ENGINE=podman` or `ENGINE=docker`. On Podman, compose calls run
+through `podman-compose` when it is installed; no Docker binary is required.
+
 ---
 
 ## Pre-release Verification
@@ -15,6 +20,7 @@ The primary purpose of this Makefile. Run these before tagging a release.
 | `make dogfood` | Full OSS UX on local code: builds the Go launcher + every service image (`:dev` tag), wires up an isolated `$DECEPTICON_HOME` under `.dogfood/`, then runs the launcher. The onboard wizard, engagement picker, `compose up`, health checks, and CLI all execute exactly as a `curl \| bash` install. |
 | `make smoke` | Compose-only smoke (no launcher, no onboard wizard) — fastest possible release-shape check. Replicates only the launcher's `compose up` step: clean → build images locally → `up -d --no-build --wait` → health checks. Use when you only changed the compose stack. |
 | `make launcher` | Build the Go launcher binary at `clients/launcher/bin/decepticon`. Embedded version is `dev`, which skips release update notices and versioned config sync inside the launcher. Invoked automatically by `make dogfood`. |
+| `make install-dev` | Install **this checkout** as your daily `decepticon`: binary to `~/.local/bin` (`BIN_DIR=` to override), then sync `docker-compose.yml`, `.env.example`, and `config/litellm.yaml` into `$DECEPTICON_HOME` — the same file set `scripts/install.sh` manages. Never touches an existing `.env`. This is the dev-clone path, not the release installer: no checksums, no release channel, no systemd setup (the launcher rewrites its opscontrol unit on the next `start`). Because the `dev` binary skips config-sync, re-run this target after every checkout upgrade, then `decepticon start`. Windows is not covered — use `scripts/install.ps1` for release installs. |
 
 `make dogfood` runs against an isolated `.dogfood/` directory so the user's real `~/.decepticon` is never touched. `make clean` purges both the compose volumes and `.dogfood/` when you want a fresh onboard.
 
@@ -24,7 +30,7 @@ The primary purpose of this Makefile. Run these before tagging a release.
 
 | Target | Description |
 |--------|-------------|
-| `make dev` | Build all Docker images and start with hot-reload (`docker compose watch`) — source changes sync into containers automatically |
+| `make dev` | Build all service images and start with hot-reload (`compose watch`) — source changes sync into containers automatically |
 | `make cli-dev` | Open the interactive terminal UI locally with hot-reload (Node) — backend stays in Docker |
 
 Typical contributor workflow:

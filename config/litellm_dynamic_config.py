@@ -34,6 +34,24 @@ def _configured_credential(value: str | None) -> bool:
     return bool(candidate and not candidate.startswith(("your-", "YOUR-")))
 
 
+def _custom_openai_routes(source: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Derive the ``custom/<model>`` route from the CUSTOM_OPENAI_* trio.
+
+    The custom endpoint collapses every tier to one model
+    (decepticon-core/types/llm.py), so the catalog cannot carry a static
+    entry — the model id is operator-supplied. Seeding it here keeps the
+    documented trio sufficient on its own: without this, only
+    ``DECEPTICON_MODEL*`` env vars reached ``merge_dynamic_models`` and a
+    fresh ``decepticon onboard`` produced ``400 Invalid model name ...
+    model=custom/<model>``.
+    """
+    base = (source.get("CUSTOM_OPENAI_API_BASE") or "").strip()
+    model = (source.get("CUSTOM_OPENAI_MODEL") or "").strip()
+    if not base or not model:
+        return []
+    return [build_model_entry(f"custom/{model}")]
+
+
 def current_model_routes(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     source = env if env is not None else os.environ
     catalog = json.loads(_CURRENT_MODEL_CATALOG.read_text(encoding="utf-8"))
@@ -47,6 +65,7 @@ def current_model_routes(env: Mapping[str, str] | None = None) -> list[dict[str,
         ]
         if all(_configured_credential(source.get(name)) for name in required):
             enabled.append(copy.deepcopy(route))
+    enabled.extend(_custom_openai_routes(source))
     return enabled
 
 

@@ -1,4 +1,4 @@
-# OpenShell gateway in `docker compose`
+# OpenShell gateway in Compose
 
 The default sandbox provider is `openshell` (`backends/providers.py`) — every
 engagement sandbox is born confined by the kernel policy compiled from its
@@ -33,8 +33,9 @@ engines. Docker vs Podman is the second axis, selected here.
 ## Quick start
 
 ```bash
-make openshell-up                 # ENGINE=docker (default)
+make openshell-up                 # ENGINE=auto: Docker when installed, else Podman
 make openshell-up ENGINE=podman   # rootless boundary (recommended)
+make openshell-up ENGINE=docker   # force Docker
 make openshell-down               # tear down (keeps the JWT/data dir)
 ```
 
@@ -44,12 +45,25 @@ the engine-specific env, and points `langgraph` at the gateway
 
 ```bash
 DECEPTICON_OPENSHELL_ENDPOINT=host.docker.internal:8080 \
-  docker compose --profile openshell up -d
+  docker compose --profile openshell up -d     # Docker
+
+DECEPTICON_OPENSHELL_ENDPOINT=host.containers.internal:8080 \
+  podman-compose --profile openshell up -d     # Podman (no Docker required)
 ```
 
 The `openshell` profile builds `decepticon-public-web:local` from
 `containers/public-web.Dockerfile` when the image is absent, before the gateway
-starts. Its one-shot service exits after checking the Rust web CLI. The Quantum
+starts. The build context lives in a repository checkout, which a `curl | bash`
+install does not have — so on a release install, build the image once from a
+checkout (same user = same rootless image store, no import step):
+
+```bash
+git clone https://github.com/BitterSecurity/Decepticon.git && cd Decepticon
+podman build -f containers/public-web.Dockerfile -t decepticon-public-web:local .
+# or: docker build -f containers/public-web.Dockerfile -t decepticon-public-web:local .
+```
+
+Its one-shot service exits after checking the Rust web CLI. The Quantum
 server uses that image for public `web_search` and `web_fetch`, separately from
 `DECEPTICON_OPENSHELL_IMAGE`. Set `DECEPTICON_PUBLIC_WEB_IMAGE` to another
 available image only when it contains the same Rust CLI at
@@ -83,7 +97,7 @@ read the host-owned JWT keys and the socket. Data/JWT dir defaults to
 `~/.decepticon/openshell` (user-writable; the podman `gateway.toml` is rendered
 there with that path).
 
-### Docker — supported (default)
+### Docker — supported (auto-selected on Docker hosts)
 
 ```bash
 make openshell-up            # ENGINE=docker

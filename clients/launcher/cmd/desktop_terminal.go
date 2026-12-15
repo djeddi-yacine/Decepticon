@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 	"os"
 	"os/exec"
 	"strconv"
@@ -88,10 +89,15 @@ func writeDesktopTerminalOverlay(home, existing string, owner *desktopTerminalOw
 	return file.Name(), nil
 }
 
-func terminalDocker(args ...string) ([]byte, error) {
+func terminalContainer(args ...string) ([]byte, error) {
+	config.ApplyContainerRuntimeOverride()
+	rt, err := containerruntime.Detect()
+	if err != nil {
+		return nil, fmt.Errorf("owned terminal setup failed: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, rt.ContainerBin(), args...).CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("owned terminal setup failed: %w", err)
 	}
@@ -103,7 +109,7 @@ func (owner *desktopTerminalOwner) receipt() (*desktopTerminalReceipt, error) {
 	if stack := strings.TrimSpace(os.Getenv("DECEPTICON_STACK_NAME")); stack != "" {
 		name += "-" + stack
 	}
-	data, err := terminalDocker("inspect", "--type", "container", name+"-sandbox")
+	data, err := terminalContainer("inspect", "--type", "container", name+"-sandbox")
 	if err != nil {
 		return nil, err
 	}
@@ -129,12 +135,12 @@ func (owner *desktopTerminalOwner) receipt() (*desktopTerminalReceipt, error) {
 		return nil, fmt.Errorf("invalid sandbox identity")
 	}
 	// Preserve an existing agent shell; only create its default session when absent.
-	if _, err := terminalDocker("exec", record.ID, "tmux", "has-session", "-t", "=main"); err != nil {
-		if _, err := terminalDocker("exec", record.ID, "tmux", "new-session", "-d", "-s", "main", "-c", "/workspace"); err != nil {
+	if _, err := terminalContainer("exec", record.ID, "tmux", "has-session", "-t", "=main"); err != nil {
+		if _, err := terminalContainer("exec", record.ID, "tmux", "new-session", "-d", "-s", "main", "-c", "/workspace"); err != nil {
 			return nil, err
 		}
 	}
-	status, err := terminalDocker("exec", record.ID, "tmux", "show-options", "-A", "-t", "=main:", "-v", "status")
+	status, err := terminalContainer("exec", record.ID, "tmux", "show-options", "-A", "-t", "=main:", "-v", "status")
 	if err != nil {
 		return nil, err
 	}

@@ -1,10 +1,15 @@
 package platform
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 )
 
 // osReleasePath is overridable in tests. The default reads the
@@ -12,25 +17,29 @@ import (
 // distribution (Debian, Kali, Arch, BlackArch, Parrot, Raspberry Pi OS).
 var osReleasePath = "/etc/os-release"
 
-// dockerProbe runs a `docker` subcommand and reports whether it
-// succeeded. Overridable in tests so the host's real Docker state does
-// not make the suite non-deterministic.
-var dockerProbe = func(args ...string) bool {
-	return exec.Command("docker", args...).Run() == nil
-}
+// detectRuntime probes the container runtime. Overridable in tests so the
+// host's real runtime state does not make the suite non-deterministic.
+var detectRuntime = containerruntime.Detect
+
+// composeProbe reports whether the detected compose provider answers.
+// Overridable in tests for the same reason.
+var composeProbe = composeProviderAvailable
 
 // SystemInfo is a one-shot snapshot of the host environment. `decepticon
 // onboard` renders it so the user can confirm — before configuring any
-// credentials — that the machine they are on is actually able to run the
-// Docker stack, on whichever OS/architecture they happen to be using.
+// credentials — that the machine they are on can actually run the container
+// stack, on whichever OS/architecture they happen to be using.
 type SystemInfo struct {
 	OS               string // GOOS: "windows", "darwin", "linux"
 	Arch             string // GOARCH: "amd64", "arm64", ...
 	Distro           string // Linux distro pretty-name; "" off Linux
 	IsWSL            bool   // running inside Windows Subsystem for Linux
-	DockerInstalled  bool   // a `docker` binary is on PATH
-	DockerRunning    bool   // the Docker daemon answers `docker info`
-	ComposeAvailable bool   // Docker Compose v2 (`docker compose`) works
+	RuntimeName      string // "docker", "podman", or "nerdctl"; "" when none
+	RuntimeVersion   string // engine version, for diagnostics
+	RuntimeInstalled bool   // a supported runtime binary is on PATH and responds
+	RuntimeRunning   bool   // the engine answers `<bin> info`
+	ComposeAvailable bool   // a Compose v2-compatible provider works
+	Rootless         bool   // Podman/Docker is running rootless
 }
 
 // LinuxDistro returns the human-readable distribution name from
@@ -53,9 +62,9 @@ func LinuxDistro() string {
 	return ""
 }
 
-// Detect probes the host environment once. The Docker checks shell out
-// to the `docker` CLI; each is independently guarded so a missing binary
-// or stopped daemon degrades to a false flag rather than an error.
+// Detect probes the host environment once through the shared runtime
+// detector. A missing binary or stopped engine degrades to false flags
+// rather than an error, so onboarding can still configure credentials.
 func Detect() SystemInfo {
 	si := SystemInfo{
 		OS:     runtime.GOOS,
@@ -63,12 +72,27 @@ func Detect() SystemInfo {
 		Distro: LinuxDistro(),
 		IsWSL:  IsWSL(),
 	}
-	if _, err := exec.LookPath("docker"); err == nil {
-		si.DockerInstalled = true
-		si.DockerRunning = dockerProbe("info")
-		si.ComposeAvailable = dockerProbe("compose", "version")
+	config.ApplyContainerRuntimeOverride()
+	rt, err := detectRuntime()
+	if err != nil {
+		return si
 	}
+	si.RuntimeName = rt.Name
+	si.RuntimeVersion = rt.Version
+	si.RuntimeInstalled = true
+	// Detect only returns after `<bin> info` succeeds.
+	si.RuntimeRunning = true
+	si.Rootless = rt.Rootless
+	si.ComposeAvailable = composeProbe(rt)
 	return si
+}
+
+func composeProviderAvailable(rt containerruntime.Runtime) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bin, prefix := rt.ComposeCommand()
+	args := append(append([]string{}, prefix...), "version")
+	return exec.CommandContext(ctx, bin, args...).Run() == nil
 }
 
 // OSLabel returns a friendly OS name for display.
@@ -88,33 +112,65 @@ func (si SystemInfo) OSLabel() string {
 	}
 }
 
-// Ready reports whether the host can run the Decepticon stack right now
-// (Docker installed, daemon up, Compose v2 present).
-func (si SystemInfo) Ready() bool {
-	return si.DockerInstalled && si.DockerRunning && si.ComposeAvailable
+// RuntimeLabel renders the detected runtime for the onboarding summary.
+func (si SystemInfo) RuntimeLabel() string {
+	if si.RuntimeName == "" {
+		return "not found"
+	}
+	label := si.RuntimeName
+	if si.RuntimeVersion != "" {
+		label += " " + si.RuntimeVersion
+	}
+	if si.Rootless {
+		label += " · rootless"
+	}
+	if si.ComposeAvailable {
+		label += " · compose"
+	}
+	return label
 }
 
-// DockerHint returns OS-appropriate remediation text when Docker is not
-// usable, or "" when everything is ready.
-func (si SystemInfo) DockerHint() string {
-	if !si.DockerInstalled {
+// Ready reports whether the host can run the Decepticon stack right now
+// (runtime installed and responsive, Compose provider present).
+func (si SystemInfo) Ready() bool {
+	return si.RuntimeInstalled && si.RuntimeRunning && si.ComposeAvailable
+}
+
+// RuntimeHint returns OS- and engine-appropriate remediation text when
+// the stack cannot start, or "" when everything is ready.
+func (si SystemInfo) RuntimeHint() string {
+	if !si.RuntimeInstalled {
 		switch si.OS {
 		case "windows":
-			return "Docker not found — install Docker Desktop: https://docs.docker.com/desktop/install/windows-install/"
+			return "No container runtime found — install Docker Desktop: https://docs.docker.com/desktop/install/windows-install/ or Podman Desktop: https://podman-desktop.io/"
 		case "darwin":
-			return "Docker not found — install Docker Desktop: https://docs.docker.com/desktop/install/mac-install/"
+			return "No container runtime found — install Docker Desktop: https://docs.docker.com/desktop/install/mac-install/ or Podman Desktop: https://podman-desktop.io/"
 		default:
-			return "Docker not found — install Docker Engine: https://docs.docker.com/engine/install/"
+			return "No container runtime found — install Podman with podman-compose: https://podman.io/docs/installation, or Docker Engine with Compose v2: https://docs.docker.com/engine/install/"
 		}
 	}
-	if !si.DockerRunning {
-		if si.OS == "linux" && !si.IsWSL {
-			return "Docker is installed but the daemon is not running — start it with: sudo systemctl start docker"
+	if !si.RuntimeRunning {
+		switch si.RuntimeName {
+		case "podman":
+			return "Podman is installed but not responding — run `podman info` to diagnose, and ensure cgroups v2 is enabled."
+		case "docker":
+			if si.OS == "linux" && !si.IsWSL {
+				return "Docker is installed but the daemon is not running — start it with: sudo systemctl start docker"
+			}
+			return "Docker is installed but not running — start Docker Desktop, then re-run onboarding."
+		default:
+			return si.RuntimeName + " is installed but not responding — run `" + si.RuntimeName + " info` to diagnose."
 		}
-		return "Docker is installed but not running — start Docker Desktop, then re-run onboarding."
 	}
 	if !si.ComposeAvailable {
-		return "Docker Compose v2 is missing — install the compose plugin: https://docs.docker.com/compose/install/"
+		switch si.RuntimeName {
+		case "podman":
+			return "podman-compose is missing — install https://github.com/containers/podman-compose (recommended; no Docker tooling required) or configure a Podman compose provider."
+		case "docker":
+			return "Docker Compose v2 is missing — install the compose plugin: https://docs.docker.com/compose/install/"
+		default:
+			return si.RuntimeName + " has no Compose v2-compatible provider — install one and retry onboarding."
+		}
 	}
 	return ""
 }

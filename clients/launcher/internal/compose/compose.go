@@ -34,15 +34,23 @@ type Compose struct {
 // runtime is reachable so existing tests and dev workflows that don't
 // have Podman installed keep working unchanged.
 func New() *Compose {
-	home := config.DecepticonHome()
+	config.ApplyContainerRuntimeOverride()
 	rt, err := runtime.Detect()
 	if err != nil {
 		// No runtime available right now — fall back to assuming
 		// docker. The user will get a clear error from the first
 		// `docker` exec if it's really missing, and the onboard
 		// System Check surfaces it well before reaching here.
-		rt = runtime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}}
+		rt = runtime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}, EngineBin: "docker"}
 	}
+	return NewWithRuntime(rt)
+}
+
+// NewWithRuntime builds a Compose instance around an already-detected
+// runtime. Callers that probe the runtime during preflight use this to
+// avoid a second probe with a potentially different result.
+func NewWithRuntime(rt runtime.Runtime) *Compose {
+	home := config.DecepticonHome()
 	return &Compose{
 		Home:        home,
 		ComposeFile: filepath.Join(home, "docker-compose.yml"),
@@ -59,16 +67,21 @@ func New() *Compose {
 // only so `down` / `stop` can sweep every container regardless of
 // which workloads the agent ended up spawning.
 var Profiles = struct {
-	CLI       string
-	C2        string
-	AD        string
-	Reversing string
-	OpenShell string
+	CLI        string
+	C2         string
+	AD         string
+	Reversing  string
+	OpenShell  string
+	TimeWindow string
 }{
 	CLI:       "cli",
 	C2:        "c2-sliver",
 	AD:        "ad",
 	Reversing: "reversing",
+	// TimeWindow gates the time-window-resumer sidecar (opt-in). It is never
+	// activated by `start`; it is listed in AllProfiles so `down` / `stop`
+	// sweep the container when an operator did enable it.
+	TimeWindow: "time-window",
 	// OpenShell is the standing sandbox-admission gateway. Unlike the
 	// specialist workloads, `decepticon start` activates it alongside
 	// `cli` so the default `openshell` sandbox provider can admit
@@ -88,23 +101,20 @@ func AllProfiles() []string {
 		"--profile", Profiles.AD,
 		"--profile", Profiles.Reversing,
 		"--profile", Profiles.OpenShell,
+		"--profile", Profiles.TimeWindow,
 	}
 }
 
 // baseArgs returns the common compose arguments for the detected
-// runtime. For Docker this is ["compose", "-f", ...]; for Podman 4.4+
-// it's the same shape; for the podman-compose wrapper the leading
-// "compose" is omitted because the wrapper IS the compose tool.
+// runtime. Docker and nerdctl produce ["compose", "-f", ...]; the
+// standalone podman-compose provider has no leading "compose" because
+// the provider binary IS the compose tool.
 //
-// Defaults to ["compose"] when c.Runtime is the zero value so tests
-// that instantiate Compose{} directly (without going through New())
-// still produce the Docker-shaped argv.
+// A zero-value Runtime defaults to ["compose"] so tests that
+// instantiate Compose{} directly (without going through New()) still
+// produce the Docker-shaped argv.
 func (c *Compose) baseArgs() []string {
-	prefix := c.Runtime.ComposeArgs
-	if prefix == nil && c.Runtime.Bin == "" {
-		prefix = []string{"compose"}
-	}
-	args := append([]string{}, prefix...)
+	args := append([]string{}, c.Runtime.ComposePrefix()...)
 	// `-p` is explicit so the launcher's project name matches what the
 	// opscontrol daemon uses on its own compose calls (DockerComposeBackend
 	// reads the same helper). Without `-p`, compose defaults to the
@@ -179,13 +189,21 @@ func (c *Compose) composeEnv() []string {
 	// values into the SAME compose project. See
 	// infracontrol.ComposeCommandEnv() for the rationale.
 	env := infracontrol.ComposeCommandEnv()
-	if v := c.readVersion(); v != "" {
-		env = append(env, "DECEPTICON_VERSION="+imageTag(v))
+	// "dev" is a local-only tag: pinning it would make every service resolve
+	// :dev on an install that runs the published images (see CliEnvVersion).
+	// A dev build that wants :dev exports DECEPTICON_VERSION itself — that is
+	// how `make dogfood` selects the images it just built.
+	if v := imageTag(c.readVersion()); v != "" && v != "dev" {
+		env = append(env, "DECEPTICON_VERSION="+v)
 	}
 	// Inject DOCKER_HOST for Podman so nested Docker-API clients in
 	// containers (testcontainers, kubectl-with-docker-shim) find the
 	// Podman socket. No-op for Docker.
 	env = c.Runtime.Apply(env)
+	// DECEPTICON_CONTAINER_SOCKET is the host path the compose file mounts
+	// at /var/run/docker.sock for the CLI's Blue sensor. Podman's socket is
+	// not at the Docker default path, so it must be exported explicitly.
+	env = append(env, "DECEPTICON_CONTAINER_SOCKET="+c.Runtime.ContainerSocket())
 	return append(env, c.ExtraEnv...)
 }
 
@@ -211,27 +229,54 @@ func (c *Compose) runWithStderr(args []string, interactive bool, stderr io.Write
 		cmd.Stderr = stderr
 	}
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s compose %s: %w", c.Runtime.Name, strings.Join(args, " "), err)
+		return fmt.Errorf("%s: %w", c.commandLabel(args), err)
 	}
 	return nil
 }
 
-// Up starts services in detached mode and blocks until healthchecks pass.
+// commandLabel renders the compose invocation for error messages using the
+// detected provider (e.g. "podman-compose -p ..." or "docker compose -p ...").
+func (c *Compose) commandLabel(args []string) string {
+	bin, prefix := c.Runtime.ComposeCommand()
+	parts := append([]string{bin}, prefix...)
+	parts = append(parts, args...)
+	return strings.Join(parts, " ")
+}
+
+// Up starts services in detached mode and, where the provider's `--wait` is
+// trustworthy, blocks until healthchecks pass.
 //
-// `--wait` (Docker Compose 2.0+) makes `up` block until each service's compose
-// healthcheck transitions to healthy, eliminating the need for the launcher to
-// re-implement HTTP polling.
-//
-// `--wait-timeout` is the single user-facing patience knob. Override via
-// DECEPTICON_STARTUP_TIMEOUT_SECONDS for slower hardware. Default 600s
-// covers most environments after measuring 136s LiteLLM cold start in CI.
+// `--wait` (Docker Compose 2.0+) blocks until each service's healthcheck
+// transitions to healthy and treats exit(0) one-shot services as satisfied.
+// podman-compose does not: its --wait runs `podman wait --condition=running`
+// for services without a healthcheck, and this stack ships one-shot services
+// that exit immediately (the OpenShell web-image check and the gateway cert
+// generator), so `up` blocks until --wait-timeout. On Podman the launcher's
+// own readiness wait (health.WaitForServices) is authoritative instead.
 func (c *Compose) Up(profiles ...string) error {
+	return c.upWithNetworkRecovery(c.upArgs(profiles...))
+}
+
+// upArgs builds the `up` argv: profile flags, detached no-build, then the wait
+// flags when this runtime's provider implements them compatibly (see waitArgs).
+func (c *Compose) upArgs(profiles ...string) []string {
 	args := []string{}
 	for _, p := range profiles {
 		args = append(args, "--profile", p)
 	}
-	args = append(args, "up", "-d", "--no-build", "--wait", "--wait-timeout", startupTimeoutSeconds())
-	return c.upWithNetworkRecovery(args)
+	args = append(args, "up", "-d", "--no-build")
+	return append(args, c.waitArgs()...)
+}
+
+// waitArgs returns the `up` wait flags for this runtime. `--wait-timeout` is
+// the single user-facing patience knob for Docker Compose; override it via
+// DECEPTICON_STARTUP_TIMEOUT_SECONDS (default 600s, measured against a 136s
+// LiteLLM cold start in CI). Podman gets neither flag — see Up.
+func (c *Compose) waitArgs() []string {
+	if c.Runtime.Name == "podman" {
+		return nil
+	}
+	return []string{"--wait", "--wait-timeout", startupTimeoutSeconds()}
 }
 
 func (c *Compose) UpDatabases() error {
@@ -289,6 +334,23 @@ func (c *Compose) Pull(version string) error {
 
 func imageTag(version string) string {
 	return strings.TrimPrefix(strings.TrimSpace(version), "v")
+}
+
+// CliEnvVersion returns the DECEPTICON_VERSION value to inject into the
+// interactive CLI container environment, or "" to leave it out.
+//
+// DECEPTICON_VERSION is both the container env var the CLI reports and the
+// image tag every service interpolates. Compose applies `run -e` values to
+// interpolation, so injecting the local-only "dev" tag (a launcher built with
+// version=dev, e.g. `make install-dev`) would make every service resolve
+// ":dev" — which is not published, so `run` falls back to building from
+// Dockerfiles that a release install does not ship. Release tags are injected
+// as before.
+func CliEnvVersion(version string) string {
+	if imageTag(version) == "dev" {
+		return ""
+	}
+	return strings.TrimSpace(version)
 }
 
 // Ps shows service status.
@@ -354,7 +416,7 @@ func (c *Compose) RunInteractive(profiles []string, service string, env map[stri
 // versions.
 func (c *Compose) CleanScratch() {
 	cmd := exec.Command(
-		c.Runtime.Bin,
+		c.Runtime.ContainerBin(),
 		"exec",
 		ContainerName("sandbox"),
 		"rm",
@@ -373,13 +435,15 @@ func (c *Compose) RemoveOrphanedCLI() {
 	// Best-effort cleanup of orphaned CLI containers.
 	// Anchor the filter to the stack naming convention used by ContainerName
 	// so we don't accidentally match unrelated containers. Use the detected
-	// runtime binary (docker / podman / nerdctl) and its env.
+	// engine binary (docker / podman / nerdctl) and its env — never the
+	// compose provider, which may be podman-compose and does not implement
+	// the container CLI.
 	stack := strings.TrimSpace(os.Getenv("DECEPTICON_STACK_NAME"))
 	prefix := "decepticon"
 	if stack != "" {
 		prefix = "decepticon-" + stack
 	}
-	ps := exec.Command(c.Runtime.Bin, "ps", "-aq", "--filter", fmt.Sprintf("name=^%s-cli", prefix))
+	ps := exec.Command(c.Runtime.ContainerBin(), "ps", "-aq", "--filter", fmt.Sprintf("name=^%s-cli", prefix))
 	ps.Env = c.composeEnv()
 	out, err := ps.Output()
 	if err != nil || len(out) == 0 {
@@ -387,7 +451,7 @@ func (c *Compose) RemoveOrphanedCLI() {
 	}
 	ids := strings.Fields(strings.TrimSpace(string(out)))
 	for _, id := range ids {
-		rm := exec.Command(c.Runtime.Bin, "rm", "-f", id)
+		rm := exec.Command(c.Runtime.ContainerBin(), "rm", "-f", id)
 		rm.Env = c.composeEnv()
 		_ = rm.Run()
 	}

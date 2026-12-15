@@ -9,9 +9,13 @@ package infracontrol
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
+	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/openshell"
+	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 )
 
 // StackName returns the value of DECEPTICON_STACK_NAME, sanitized to
@@ -205,5 +209,56 @@ func ComposeCommandEnv() []string {
 	// Match --wait-timeout and normalize for the daemon too: different values
 	// change the Compose config hash and can recreate live services unexpectedly.
 	env = append(env, "DECEPTICON_STARTUP_TIMEOUT_SECONDS="+config.StartupTimeoutSeconds())
+	// Runtime-derived vars go LAST: exec.Cmd keeps the LAST entry for a
+	// duplicated key, so a fresh detection wins over a stale value the
+	// process inherited from .env (EnvironmentFile) or the operator shell.
+	env = append(env, runtimeComposeEnvFn()...)
+	return env
+}
+
+// runtimeComposeEnvFn computes the runtime-derived compose environment once
+// per process. Package var so tests can stub it.
+var runtimeComposeEnvFn = sync.OnceValue(defaultRuntimeComposeEnv)
+
+// defaultRuntimeComposeEnv derives the vars the compose file interpolates
+// from the DETECTED container runtime instead of the in-file Docker
+// defaults:
+//
+//   - DECEPTICON_CONTAINER_SOCKET — the host socket path the compose file
+//     mounts (the CLI service's /var/run/docker.sock). On a Podman host this
+//     is the rootless API socket; without it, compose calls that don't go
+//     through the launcher's compose wrapper (i.e. every daemon-side op)
+//     resolve the ${...:-/var/run/docker.sock} default and fail with
+//     "statfs /var/run/docker.sock: no such file or directory".
+//   - OPENSHELL_* — the gateway vars the launcher exports via
+//     openshell.PrepareGateway during `decepticon start`. The daemon's
+//     systemd unit does not inherit those os.Setenv calls (its env is the
+//     unit's EnvironmentFile), so agent-driven compose ops on a Podman host
+//     would otherwise interpolate Docker defaults (/var/run/docker.sock,
+//     /var/lib/openshell) and break rootless.
+//
+// Best-effort: without a usable container runtime it returns nil and compose
+// falls back to the in-file Docker defaults, matching pre-Podman behavior.
+func defaultRuntimeComposeEnv() []string {
+	rt, err := runtime.Detect()
+	if err != nil {
+		return nil
+	}
+	var env []string
+	if sock := rt.ContainerSocket(); sock != "" {
+		env = append(env, "DECEPTICON_CONTAINER_SOCKET="+sock)
+	}
+	plan, planErr := openshell.PlanGateway(config.DecepticonHome(), rt)
+	if planErr != nil {
+		return env
+	}
+	keys := make([]string, 0, len(plan.Env))
+	for k := range plan.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+plan.Env[k])
+	}
 	return env
 }

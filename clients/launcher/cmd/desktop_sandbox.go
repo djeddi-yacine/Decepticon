@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 )
 
 type dockerMount struct {
@@ -55,7 +58,12 @@ func checkDesktopSandboxMount(stackName, expected string) error {
 		container += "-" + stackName
 	}
 	container += "-sandbox"
-	out, err := exec.Command("docker", "inspect", "--type", "container", "--format", "{{json .Mounts}}", container).CombinedOutput()
+	config.ApplyContainerRuntimeOverride()
+	rt, runtimeErr := containerruntime.Detect()
+	if runtimeErr != nil {
+		return fmt.Errorf("inspect existing sandbox: %w", runtimeErr)
+	}
+	out, err := exec.Command(rt.ContainerBin(), "inspect", "--type", "container", "--format", "{{json .Mounts}}", container).CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(out), "No such object") || strings.Contains(string(out), "No such container") {
 			return nil

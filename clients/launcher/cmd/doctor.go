@@ -16,6 +16,7 @@ import (
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/health"
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/infracontrol"
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -40,10 +41,11 @@ func init() {
 		Short: "Read-only installation and service diagnostics",
 		Long: `Run read-only diagnostics on the Decepticon installation.
 
-It checks (in order): Docker presence and daemon response, Docker
-Compose V2, configuration (.env and docker-compose.yml) and
-authentication, LangGraph readiness, the opscontrol Unix socket and
-daemon health, and optional blue-team monitoring endpoints.
+It checks (in order): container runtime presence and health (Docker,
+Podman, or nerdctl), the detected Compose provider, configuration
+(.env and docker-compose.yml) and authentication, LangGraph readiness,
+the opscontrol Unix socket and daemon health, and optional blue-team
+monitoring endpoints.
 
 With --deep, read-only runtime diagnostics also run inside the
 langgraph container (python -m decepticon.diagnostics): KG store
@@ -120,10 +122,21 @@ func diagnose(ctx context.Context) doctorReport {
 			report.OK = false
 		}
 	}
-	_, err := exec.LookPath("docker")
-	add("docker", true, err == nil, "Docker executable presence", "Open https://docs.docker.com/get-docker/ and install Docker; then run `docker version`")
-	add("docker_daemon", true, doctorExec(ctx, "docker", "info", "--format", "{{.ServerVersion}}") == nil, "Docker daemon response (3s timeout)", "Start Docker Desktop or run `sudo systemctl start docker`; retry `decepticon doctor`")
-	add("compose", true, doctorExec(ctx, "docker", "compose", "version") == nil, "Docker Compose V2 response (3s timeout)", "Install the Docker Compose plugin; verify with `docker compose version`")
+	config.ApplyContainerRuntimeOverride()
+	rt, runtimeErr := containerruntime.Detect()
+	runtimeDetail := "no supported container runtime found (docker, podman, nerdctl)"
+	if runtimeErr == nil {
+		runtimeDetail = rt.String()
+	}
+	add("runtime", true, runtimeErr == nil, "Container runtime: "+runtimeDetail, "Install Podman with podman-compose (https://podman.io/docs/installation) or Docker Engine with Compose v2 (https://docs.docker.com/get-docker/); verify with `podman info` or `docker info`, then retry `decepticon doctor`")
+	composeOK := false
+	composeDetail := "Compose provider response (3s timeout)"
+	if runtimeErr == nil {
+		bin, prefix := rt.ComposeCommand()
+		composeOK = doctorExec(ctx, bin, append(append([]string{}, prefix...), "version")...) == nil
+		composeDetail = filepath.Base(bin) + " version response (3s timeout)"
+	}
+	add("compose", true, composeOK, composeDetail, "Install podman-compose for Podman or Docker Compose v2 for Docker; verify with `podman-compose version` or `docker compose version`")
 	env, configErr := config.LoadEnv(config.EnvPath())
 	_, composeErr := os.Stat(filepath.Join(config.DecepticonHome(), "docker-compose.yml"))
 	add("config", true, configErr == nil && composeErr == nil, "Readable configuration and Compose file presence", "Run `decepticon onboard` for a new install; for existing installs inspect `decepticon status` before changing configuration")
@@ -137,7 +150,7 @@ func diagnose(ctx context.Context) doctorReport {
 	if graphErr != nil {
 		graphDetail = graphErr.Error()
 	}
-	add("langgraph", true, graphErr == nil, graphDetail, "Inspect LANGGRAPH_PORT and Docker published ports; compare host connectivity with container health using `decepticon logs langgraph`; retry `decepticon start --no-update`")
+	add("langgraph", true, graphErr == nil, graphDetail, "Inspect LANGGRAPH_PORT and published container ports; compare host connectivity with container health using `decepticon logs langgraph`; retry `decepticon start --no-update`")
 	socket := infracontrol.HostSocketPath()
 	info, socketErr := os.Stat(socket)
 	add("opscontrol_socket", false, socketErr == nil && info.Mode()&os.ModeSocket != 0, "Opscontrol Unix socket presence", "Run `decepticon infracontrol status`; start with `decepticon start --no-update`")

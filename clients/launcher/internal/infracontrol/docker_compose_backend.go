@@ -14,11 +14,13 @@ import (
 	"sync"
 
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
+	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 )
 
-// DockerComposeBackend shells out to `docker compose` to fulfill the
-// Backend Protocol. ADR-0006 §5' chose shell-out over the docker SDK
-// so profile resolution (depends_on chains, healthchecks, wait
+// DockerComposeBackend shells out to the detected Compose provider
+// (`docker compose`, `podman-compose`, or `nerdctl compose`) to fulfill
+// the Backend Protocol. ADR-0006 §5' chose shell-out over a container
+// SDK so profile resolution (depends_on chains, healthchecks, wait
 // semantics) stays in upstream compose. This keeps a non-trivial
 // resolver out of our codebase.
 type DockerComposeBackend struct {
@@ -28,6 +30,10 @@ type DockerComposeBackend struct {
 	ComposeFile string
 	EnvFile     string
 	ExtraFiles  []string
+	// Runtime is the compose provider selected by the launcher. It may
+	// point at podman-compose, so container-engine calls must use
+	// Runtime.ContainerBin() rather than Runtime.Bin.
+	Runtime runtime.Runtime
 	// WaitTimeoutSeconds caps the `--wait` flag on `up`. ADR-0006
 	// notes BHCE cold-start is ~30s; we default to 180s to absorb
 	// goose migrations and dawgs index build.
@@ -39,11 +45,31 @@ type DockerComposeBackend struct {
 // standard $DECEPTICON_HOME paths.
 func NewDockerComposeBackend() *DockerComposeBackend {
 	home := config.DecepticonHome()
+	config.ApplyContainerRuntimeOverride()
+	rt, err := runtime.Detect()
+	if err != nil {
+		rt = runtime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}, EngineBin: "docker"}
+	}
 	return &DockerComposeBackend{
 		ComposeFile:        filepath.Join(home, "docker-compose.yml"),
 		EnvFile:            filepath.Join(home, ".env"),
 		WaitTimeoutSeconds: 180,
+		Runtime:            rt,
 	}
+}
+
+// runtimeOrDocker keeps partially-initialized backends (tests, legacy
+// callers) on the historical Docker default.
+func (b *DockerComposeBackend) runtimeOrDocker() runtime.Runtime {
+	if b.Runtime.Bin != "" || b.Runtime.Name != "" {
+		return b.Runtime
+	}
+	return runtime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}, EngineBin: "docker"}
+}
+
+func (b *DockerComposeBackend) composeBin() string {
+	bin, _ := b.runtimeOrDocker().ComposeCommand()
+	return bin
 }
 
 func (b *DockerComposeBackend) Name() string { return "docker-compose" }
@@ -56,12 +82,12 @@ func (b *DockerComposeBackend) Name() string { return "docker-compose" }
 // instead of getting a "container_name already in use" conflict from
 // docker when the two project names accidentally drift apart.
 func (b *DockerComposeBackend) baseArgs() []string {
-	args := []string{
-		"compose",
+	args := append([]string{}, b.runtimeOrDocker().ComposePrefix()...)
+	args = append(args,
 		"-p", ComposeProjectName(),
 		"-f", b.ComposeFile,
 		"--env-file", b.EnvFile,
-	}
+	)
 	for _, f := range b.ExtraFiles {
 		args = append(args, "-f", f)
 	}
@@ -194,9 +220,9 @@ func labeledComposeOverride(services []string, workload, engagement, runID strin
 	return file.Name(), nil
 }
 
-// Start runs `docker compose --profile <workload> up -d --wait`. The
-// caller (server.go) has already taken the per-workload mutex, so
-// concurrent calls on the same workload are serialized.
+// Start runs `<compose> --profile <workload> up -d --wait`. The caller
+// (server.go) has already taken the per-workload mutex, so concurrent
+// calls on the same workload are serialized.
 //
 // `--no-recreate` is load-bearing for the agent-driven flow. Without
 // it, compose's incremental model rebuilds the merged config every
@@ -239,7 +265,7 @@ func (b *DockerComposeBackend) Start(ctx context.Context, workload, engagementID
 		"up", "-d", "--no-build", "--no-recreate", "--wait",
 		"--wait-timeout", fmt.Sprintf("%d", b.WaitTimeoutSeconds),
 	)
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := exec.CommandContext(ctx, b.composeBin(), args...)
 	cmd.Env = ComposeCommandEnv()
 	if workspace != "" {
 		cmd.Env = append(cmd.Env, "DECEPTICON_ENGAGEMENT_WORKSPACE="+workspace)
@@ -258,14 +284,14 @@ func (b *DockerComposeBackend) Start(ctx context.Context, workload, engagementID
 //
 // The dynamic-spawn contract (ADR-0006) implies a full lifecycle:
 // `ops_start("ad")` materializes the BHCE sidecars, `ops_stop("ad")`
-// should leave the operator's `docker ps` exactly as it was before
+// should leave the operator's container list exactly as it was before
 // the spawn — otherwise `Exited (0)` BHCE / Neo4j / postgres-init
 // containers accumulate across an engagement and the operator has to
 // clean them by hand. Named volumes survive `rm` (compose only
 // removes volumes when `down -v` is passed), so BHCE's Neo4j and
 // Postgres data is preserved across stop/start cycles.
 //
-// Subtle: `docker compose --profile X stop` and `--profile X rm` do
+// Subtle: `compose --profile X stop` and `compose --profile X rm` do
 // NOT operate on profile X exclusively. Per compose docs, "service
 // without profile is always selected" — so the profile flag is
 // additive (default + X) and naive `--profile X stop` would halt the
@@ -289,7 +315,7 @@ func (b *DockerComposeBackend) Stop(ctx context.Context, workload string) error 
 		"--filter", "label=decepticon.run=" + run.runID,
 		"--filter", "label=decepticon.workload=" + workload,
 	}
-	psCmd := exec.CommandContext(ctx, "docker", filterArgs...)
+	psCmd := exec.CommandContext(ctx, b.runtimeOrDocker().ContainerBin(), filterArgs...)
 	out, err := psCmd.Output()
 	if err != nil {
 		return fmt.Errorf("list workload containers: %w", err)
@@ -299,11 +325,12 @@ func (b *DockerComposeBackend) Stop(ctx context.Context, workload string) error 
 		b.runs.Delete(workload)
 		return nil
 	}
-	stopCmd := exec.CommandContext(ctx, "docker", append([]string{"stop"}, containers...)...)
+	engine := b.runtimeOrDocker().ContainerBin()
+	stopCmd := exec.CommandContext(ctx, engine, append([]string{"stop"}, containers...)...)
 	if out, err := stopCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("stop workload containers: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	rmCmd := exec.CommandContext(ctx, "docker", append([]string{"rm", "-f"}, containers...)...)
+	rmCmd := exec.CommandContext(ctx, engine, append([]string{"rm", "-f"}, containers...)...)
 	if out, err := rmCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("remove workload containers: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -332,7 +359,7 @@ func (b *DockerComposeBackend) profileExclusiveServices(ctx context.Context, wor
 	return exclusive, nil
 }
 
-// listServices runs `docker compose config --services [--profile X]`
+// listServices runs `<compose> config --services [--profile X]`
 // and returns the parsed service-name list.
 func (b *DockerComposeBackend) listServices(ctx context.Context, profile string) ([]string, error) {
 	args := b.baseArgs()
@@ -340,7 +367,7 @@ func (b *DockerComposeBackend) listServices(ctx context.Context, profile string)
 		args = append(args, "--profile", profile)
 	}
 	args = append(args, "config", "--services")
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := exec.CommandContext(ctx, b.composeBin(), args...)
 	cmd.Env = ComposeCommandEnv()
 	out, err := cmd.Output()
 	if err != nil {
@@ -356,7 +383,7 @@ func (b *DockerComposeBackend) listServices(ctx context.Context, profile string)
 }
 
 // List delegates to the in-memory registry. ADR-0006 §5' allows the
-// backend to be the source of truth, but a `docker compose ps` round
+// backend to be the source of truth, but a `<compose> ps` round
 // trip for every `ops_status()` call is wasteful when the daemon
 // already owns the lifecycle transitions that mutate state. The
 // registry is the source of truth; backend.List exists so future

@@ -13,7 +13,7 @@ func (c *Compose) query(args ...string) ([]byte, error) {
 	command.Env = c.composeEnv()
 	output, err := command.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("%s compose %s: %w: %s", c.Runtime.Name, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+		return nil, fmt.Errorf("%s: %w: %s", c.commandLabel(append(c.baseArgs(), args...)), err, strings.TrimSpace(string(output)))
 	}
 	return output, nil
 }

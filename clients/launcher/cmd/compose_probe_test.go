@@ -62,14 +62,14 @@ func TestComposeProbeReportsDeadlineAndCancellation(t *testing.T) {
 
 func TestComposeProbeStillRejectsMissingPlugin(t *testing.T) {
 	err := checkComposeVersion(context.Background(), composeProbeProcess("missing"))
-	if err == nil || !strings.Contains(err.Error(), "unknown command: compose") || !strings.Contains(err.Error(), "Compose V2 is required") {
+	if err == nil || !strings.Contains(err.Error(), "unknown command: compose") || !strings.Contains(err.Error(), "Compose v2-compatible provider is required") {
 		t.Fatal(err)
 	}
 }
 
 func TestComposeProbeOwnDeadlineDefersToActualStartup(t *testing.T) {
 	err := checkComposeVersion(context.Background(), composeProbeProcess("blocked"))
-	if !errors.Is(err, errComposeProbeTimeout) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "docker compose version") {
+	if !errors.Is(err, errComposeProbeTimeout) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "diagnose the CLI/plugin") {
 		t.Fatalf("unexpected discovery result: %v", err)
 	}
 }

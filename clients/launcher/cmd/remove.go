@@ -26,7 +26,7 @@ var removeCmd = &cobra.Command{
 	Use:     "remove",
 	Aliases: []string{"uninstall"},
 	Short:   "Uninstall Decepticon completely",
-	Long: `Uninstall Decepticon completely: stop services, remove Docker
+	Long: `Uninstall Decepticon completely: stop services, remove container
 images and containers, and delete the installation directory
 (~/.decepticon) including configuration and engagement workspaces.
 
@@ -52,7 +52,7 @@ func runRemove(cmd *cobra.Command, args []string) error {
 			huh.NewGroup(
 				huh.NewConfirm().
 					Title("Remove Decepticon?").
-					Description("This will stop all services, remove Docker images, and delete configuration.").
+					Description("This will stop all services, remove container images, and delete configuration.").
 					Affirmative("Yes, remove").
 					Negative("Cancel").
 					Value(&confirm),
@@ -105,12 +105,13 @@ func runRemove(cmd *cobra.Command, args []string) error {
 	}
 	c.RemoveOrphanedCLI()
 
-	// Phase 2: Remove Docker images
-	ui.Info("Removing Docker images...")
-	out, err := exec.Command("docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference=*decepticon*").Output()
+	// Phase 2: Remove container images
+	ui.Info("Removing container images...")
+	engine := c.Runtime.ContainerBin()
+	out, err := exec.Command(engine, "images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference=*decepticon*").Output()
 	if err == nil {
 		for _, img := range strings.Fields(strings.TrimSpace(string(out))) {
-			_ = exec.Command("docker", "rmi", "-f", img).Run()
+			_ = exec.Command(engine, "rmi", "-f", img).Run()
 		}
 	}
 

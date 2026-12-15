@@ -26,7 +26,11 @@ func (c *Compose) ProbeCLI(parent context.Context) error {
 	}
 	deadline, _ := ctx.Deadline()
 	millis := max(1, time.Until(deadline).Milliseconds())
-	args := append(c.baseArgs(), "exec", "-T", "cli", "node", "-e", cliReadinessScript, strconv.FormatInt(millis, 10), strconv.Itoa(health.MaxCatalogBytes))
+	// The cli service is behind the cli profile: podman-compose rejects exec
+	// into a profiled service unless that profile is enabled on the same
+	// invocation ("missing services [cli]"), while Docker Compose resolves it
+	// either way.
+	args := append(c.baseArgs(), "--profile", Profiles.CLI, "exec", "-T", "cli", "node", "-e", cliReadinessScript, strconv.FormatInt(millis, 10), strconv.Itoa(health.MaxCatalogBytes))
 	command := exec.CommandContext(ctx, c.Runtime.Bin, args...)
 	command.Env = c.composeEnv()
 	command.WaitDelay = 100 * time.Millisecond

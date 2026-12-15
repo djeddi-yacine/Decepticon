@@ -24,6 +24,19 @@ func TestCLIReadinessProcess(t *testing.T) {
 		if arg != "exec" {
 			continue
 		}
+		// The cli service lives behind the cli profile; podman-compose
+		// rejects exec into a profiled service unless the profile is
+		// enabled on the same invocation ("missing services [cli]").
+		profileEnabled := false
+		for j, a := range os.Args[:i] {
+			if a == "--profile" && j+1 < len(os.Args[:i]) && os.Args[:i][j+1] == "cli" {
+				profileEnabled = true
+			}
+		}
+		if !profileEnabled {
+			fmt.Fprintln(os.Stderr, "probe must enable the cli profile")
+			os.Exit(2)
+		}
 		args := os.Args[i+1:]
 		if len(args) != 7 || strings.Join(args[:4], " ") != "-T cli node -e" {
 			fmt.Fprintln(os.Stderr, "unexpected probe command")

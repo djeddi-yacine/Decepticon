@@ -26,12 +26,18 @@ Complete installation, authentication, and configuration reference.
 | Requirement | Minimum | Recommended |
 |-------------|---------|-------------|
 | OS | Linux (x86_64, arm64), macOS (arm64, x86_64), WSL2 on Windows | Ubuntu 22.04+ / Kali 2024+ / macOS 14+ / WSL2 with Ubuntu or Kali |
-| Container runtime | Docker Engine 24+ with Compose v2 **OR** Podman 4.4+ with `podman compose` **OR** nerdctl with compose plugin | Docker Desktop / Colima / Podman Desktop |
+| Container runtime | Docker Engine 24+ with Compose v2 **OR** Podman 4.4+ with `podman-compose` 1.6.0+ **OR** nerdctl with compose plugin | Docker Desktop / Colima / Podman Desktop |
 | RAM | 8 GB | 16 GB |
 | Disk | 10 GB free | 20 GB free |
 | Network | Outbound HTTPS | Low-latency connection |
 
-Docker is the only hard dependency. Everything else runs in containers.
+A container runtime is the only hard dependency; Docker is **not** required.
+Everything else runs in containers. Podman works without any Docker binary or
+daemon — the launcher drives `podman-compose` directly.
+
+Tested Podman pair for this release: **Podman 6.2.1 + podman-compose 1.6.0**
+(rootless). See [Using Podman instead of Docker](#using-podman-instead-of-docker)
+for the provider rules and caveats.
 
 ### Supported environments
 
@@ -47,7 +53,7 @@ OSS install targets and what we test against:
 | **Windows amd64** (Windows 10/11, native) | `windows/amd64` | Native. Install via `irm https://decepticon.red/install.ps1 \| iex` in PowerShell. Requires Docker Desktop. |
 | **Windows arm64** (Surface Pro X, ARM laptops) | `windows/arm64` | Native. Same PowerShell installer. |
 
-Native Windows is supported alongside WSL2 — choose whichever fits your toolchain. The Go launcher detects the OS during `decepticon onboard` and adapts its remediation hints (Docker Desktop install URL, daemon-not-running fix, missing Compose v2).
+Native Windows is supported alongside WSL2 — choose whichever fits your toolchain. The Go launcher detects the OS during `decepticon onboard` and adapts its remediation hints (Docker Desktop / Podman Desktop install URL, daemon-not-running fix, missing Compose provider).
 
 ### WSL2 notes
 
@@ -191,23 +197,100 @@ This downloads the `decepticon` CLI binary for your platform and places it in yo
 
 ### Using Podman instead of Docker
 
-Decepticon detects Podman 4.4+ automatically. The launcher prefers Docker when both are available; set `DECEPTICON_CONTAINER_RUNTIME=podman` to force Podman:
+Podman is a first-class runtime: no Docker binary and no Docker daemon are
+required anywhere in the install, start, update, doctor, or teardown paths.
+
+The installer and launcher probe `docker` first and then `podman`; force a
+specific runtime with `DECEPTICON_CONTAINER_RUNTIME=podman`, either in the
+environment or in `~/.decepticon/.env` (the launcher reads the persisted value
+before detection, and an environment variable always wins).
 
 ```bash
 # Linux (rootless Podman, recommended)
-systemctl --user enable --now podman.socket          # enable the API socket
-export DECEPTICON_CONTAINER_RUNTIME=podman           # force Podman selection
-decepticon start                                      # launcher detects + uses podman compose
+systemctl --user enable --now podman.socket          # Docker-compatible API socket (Blue sensor + nested tooling)
+export DECEPTICON_CONTAINER_RUNTIME=podman           # optional: force Podman when Docker is also installed
+decepticon start                                      # drives podman-compose, never `docker`
 ```
 
+Verified combination: **Podman 6.2.1 + podman-compose 1.6.0**, rootless, on
+Linux. Use podman-compose **1.6.0 or newer**.
+
 What the launcher handles for you:
-- Selects `podman` if `docker` is absent (or if you set the override).
-- Auto-discovers the Podman API socket (`$XDG_RUNTIME_DIR/podman/podman.sock` or `/run/user/$UID/podman/podman.sock` for rootless; `/run/podman/podman.sock` for rootful) and exports `DOCKER_HOST` so any nested Docker-API tooling (testcontainers, etc.) keeps working.
-- Uses `podman compose` (Podman 4.4+ built-in); falls back to the `podman-compose` Python wrapper on older Podman.
+- Selects `podman` if `docker` is absent (or if you set the override) and runs
+  the Compose provider as `podman-compose` when that binary exists. `podman
+  compose` is only a wrapper around an external provider, so it is used solely
+  as a fallback when a provider actually answers `podman compose version`.
+- Auto-discovers the Podman API socket (`$XDG_RUNTIME_DIR/podman/podman.sock`,
+  `/run/user/$UID/podman/podman.sock` for rootless, `/run/podman/podman.sock`
+  for rootful) and exports `DOCKER_HOST` so nested Docker-API tooling
+  (testcontainers, etc.) keeps working. The same socket is mounted into the
+  CLI container at `/var/run/docker.sock` for the `/blue` command.
+- Keeps every container-engine call (`ps`, `stop`, `rm`, `exec`, `inspect`,
+  `images`) on `podman`, and every compose call on `podman-compose`.
+- Sets `x-podman.in_pod: false` in `docker-compose.yml`, so services keep
+  separate network namespaces. Without it, podman-compose ≥ 1.x would place
+  every service in one `pod_<project>` and collapse the
+  `decepticon-net` / `sandbox-net` isolation boundary.
+- Maps `userns_mode` and `extra_hosts: host-gateway` the same way Docker
+  Compose does, so the OpenShell gateway and `host.containers.internal`
+  aliases behave identically.
+
+Make targets follow the same rule: `ENGINE=auto` (the default) uses Docker when
+it is present and Podman otherwise; override with `make smoke ENGINE=podman`.
 
 Rootless Podman caveats:
-- The `c2-sliver` profile binds privileged ports (443, 53). On rootless Podman you need either `sudo setcap CAP_NET_BIND_SERVICE=+eip $(which podman)` or add `net.ipv4.ip_unprivileged_port_start = 53` to `/etc/sysctl.conf`. Or just run rootful.
-- Bind mounts under your home directory work transparently. Mounting `/var/run/...` requires `--security-opt label=disable` on SELinux distros (Fedora, RHEL).
+- Privileged ports (below 1024): see
+  [Rootless Podman and privileged ports](#rootless-podman-and-privileged-ports)
+  below before setting any file capability — the `setcap` shortcut breaks
+  user namespaces on some hosts.
+- Bind mounts under `$HOME` (engagements, workspaces, `~/.decepticon`) work
+  without relabeling. On SELinux-enforcing hosts (Fedora, RHEL) bind mounts
+  need a relabel — run `chcon -Rt container_file_t <path>` or add `:z` to the
+  mount in a local compose override. `sudo`-owned paths such as
+  `/var/run/docker.sock` additionally need `--security-opt label=disable`.
+- The log driver policy is `json-file` with size caps. Podman accepts
+  `--log-driver json-file` (an alias for the file driver) on the tested
+  version; on older Podman builds drop the `logging:` anchor in a local
+  override if the option is rejected.
+- When no Podman API socket is running, the CLI's `/blue` mount falls back to
+  `/dev/null`: the stack starts normally and only `/blue` is unavailable until
+  you enable `podman.socket`.
+
+#### Rootless Podman and privileged ports
+
+Some workloads bind ports below 1024 on the **host** network namespace — the
+OpenShell compute path pins the sandbox supervisor to host-net, and the
+`c2-sliver` profile's DNS/TLS listeners use 53/443. The default
+`decepticon start` stack never binds below 1024, so you only need this when
+you start such a workload.
+
+Lower the unprivileged port floor (preferred — keeps everything rootless):
+
+```bash
+echo 'net.ipv4.ip_unprivileged_port_start=53' | sudo tee /etc/sysctl.d/99-decepticon-ports.conf
+sudo sysctl --system
+```
+
+Revert with `sudo rm /etc/sysctl.d/99-decepticon-ports.conf && sudo sysctl --system`.
+Running that one workload rootful (`sudo podman`) is the alternative that
+leaves the host floor untouched. The host-wide effect is that any local
+process may bind 53–1023; on a single-user workstation that is the accepted
+trade, on a shared host prefer rootful.
+
+**Do not set file capabilities on the podman binary**
+(`sudo setcap CAP_NET_BIND_SERVICE=+eip $(which podman)`). On hosts whose
+`newuidmap`/`newgidmap` use file capabilities instead of the setuid bit
+(check with `getcap /usr/bin/newuidmap`), that combination breaks rootless
+user namespaces entirely: every `podman build`/`podman run` fails with
+`newuidmap: open of uid_map failed: Permission denied`. If you already hit
+it, remove the podman capabilities and restore the helpers' setuid bit:
+
+```bash
+sudo setcap -r "$(which podman)"
+sudo setcap -r /usr/bin/newuidmap && sudo setcap -r /usr/bin/newgidmap
+sudo chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap
+podman unshare cat /proc/self/uid_map    # must print the subuid map
+```
 
 ### Using nerdctl
 

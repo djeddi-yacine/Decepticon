@@ -1,11 +1,14 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	containerruntime "github.com/BitterSecurity/Decepticon/clients/launcher/internal/runtime"
 )
 
 func TestLinuxDistroParsesPrettyName(t *testing.T) {
@@ -37,38 +40,62 @@ func TestLinuxDistroMissingFile(t *testing.T) {
 	}
 }
 
-func TestDetectDockerFlags(t *testing.T) {
-	origProbe := dockerProbe
-	defer func() { dockerProbe = origProbe }()
+func TestDetectReportsPodmanWithoutDocker(t *testing.T) {
+	origDetect, origCompose := detectRuntime, composeProbe
+	defer func() { detectRuntime, composeProbe = origDetect, origCompose }()
 
-	// Daemon down: info fails, compose still reports available.
-	dockerProbe = func(args ...string) bool {
-		return len(args) > 0 && args[0] == "compose"
+	// A Podman-only host: no docker binary anywhere, podman-compose works.
+	detectRuntime = func() (containerruntime.Runtime, error) {
+		return containerruntime.Runtime{
+			Name:        "podman",
+			Bin:         "/usr/bin/podman-compose",
+			ComposeArgs: []string{},
+			EngineBin:   "/usr/bin/podman",
+			Version:     "6.2.1",
+			Rootless:    true,
+		}, nil
 	}
+	composeProbe = func(containerruntime.Runtime) bool { return true }
+
 	si := Detect()
 	if si.OS != runtime.GOOS || si.Arch != runtime.GOARCH {
 		t.Fatalf("Detect() OS/Arch = %s/%s, want %s/%s", si.OS, si.Arch, runtime.GOOS, runtime.GOARCH)
 	}
-	if si.DockerRunning {
-		t.Error("DockerRunning should be false when `docker info` fails")
+	if si.RuntimeName != "podman" || si.RuntimeVersion != "6.2.1" {
+		t.Fatalf("Detect() runtime = %q/%q, want podman/6.2.1", si.RuntimeName, si.RuntimeVersion)
+	}
+	if !si.Ready() {
+		t.Error("Ready() = false for a Podman host with a working compose provider")
+	}
+	if si.RuntimeHint() != "" {
+		t.Errorf("RuntimeHint() = %q, want empty for a ready host", si.RuntimeHint())
+	}
+	if got := si.RuntimeLabel(); !contains(got, "podman 6.2.1") || !contains(got, "rootless") || !contains(got, "compose") {
+		t.Errorf("RuntimeLabel() = %q, want name, version, rootless and compose", got)
 	}
 }
 
-func TestSystemInfoReadyAndHint(t *testing.T) {
-	ready := SystemInfo{DockerInstalled: true, DockerRunning: true, ComposeAvailable: true}
-	if !ready.Ready() {
-		t.Error("Ready() = false for a fully-provisioned host")
+func TestDetectWithoutRuntime(t *testing.T) {
+	origDetect, origCompose := detectRuntime, composeProbe
+	defer func() { detectRuntime, composeProbe = origDetect, origCompose }()
+
+	detectRuntime = func() (containerruntime.Runtime, error) {
+		return containerruntime.Runtime{}, errors.New("no supported container runtime found")
 	}
-	if ready.DockerHint() != "" {
-		t.Errorf("DockerHint() = %q, want empty for a ready host", ready.DockerHint())
+	composeProbe = func(containerruntime.Runtime) bool {
+		t.Fatal("compose must not be probed without a runtime")
+		return false
 	}
 
-	noDocker := SystemInfo{OS: "windows"}
-	if noDocker.Ready() {
-		t.Error("Ready() = true with Docker absent")
+	si := Detect()
+	if si.RuntimeInstalled || si.RuntimeRunning || si.ComposeAvailable || si.Ready() {
+		t.Fatalf("Detect() = %#v, want all runtime flags false", si)
 	}
-	if noDocker.DockerHint() == "" {
-		t.Error("DockerHint() should explain how to install Docker")
+	if si.RuntimeHint() == "" {
+		t.Fatal("RuntimeHint() should explain how to install a runtime")
+	}
+	if si.RuntimeLabel() != "not found" {
+		t.Errorf("RuntimeLabel() = %q, want %q", si.RuntimeLabel(), "not found")
 	}
 }
 
@@ -86,108 +113,139 @@ func TestOSLabel(t *testing.T) {
 	}
 }
 
-// TestDockerHint_ComposeMissing exercises the Compose-v2-not-installed
-// branch — Docker engine itself is running but the `docker compose`
-// subcommand fails. Common on RHEL/CentOS where docker-compose v1 is
-// shipped as a separate package.
-func TestDockerHint_ComposeMissing(t *testing.T) {
+// TestRuntimeHint_ComposeMissing exercises the Compose-provider-missing
+// branch — the engine itself is running but the compose command fails.
+// Common on RHEL/CentOS where a separate compose package is required.
+func TestRuntimeHint_ComposeMissing(t *testing.T) {
 	si := SystemInfo{
 		OS:               "linux",
-		DockerInstalled:  true,
-		DockerRunning:    true,
+		RuntimeName:      "docker",
+		RuntimeInstalled: true,
+		RuntimeRunning:   true,
 		ComposeAvailable: false,
 	}
 	if si.Ready() {
-		t.Error("Ready() should be false when Compose v2 is missing")
+		t.Error("Ready() should be false when Compose is missing")
 	}
-	hint := si.DockerHint()
+	hint := si.RuntimeHint()
 	if hint == "" {
-		t.Fatal("DockerHint() should return non-empty when Compose v2 is missing")
+		t.Fatal("RuntimeHint() should return non-empty when Compose is missing")
 	}
 	if !contains(hint, "Compose v2") {
-		t.Errorf("DockerHint() = %q, want mention of 'Compose v2'", hint)
+		t.Errorf("RuntimeHint() = %q, want mention of 'Compose v2'", hint)
 	}
 }
 
-// TestDockerHint_LinuxDaemonStopped covers the Linux-non-WSL branch
+// TestRuntimeHint_PodmanComposeMissing points a Podman user at
+// podman-compose rather than Docker tooling.
+func TestRuntimeHint_PodmanComposeMissing(t *testing.T) {
+	si := SystemInfo{
+		OS:               "linux",
+		RuntimeName:      "podman",
+		RuntimeInstalled: true,
+		RuntimeRunning:   true,
+		ComposeAvailable: false,
+	}
+	hint := si.RuntimeHint()
+	if !contains(hint, "podman-compose") {
+		t.Errorf("RuntimeHint() = %q, want mention of podman-compose", hint)
+	}
+	if contains(hint, "Docker Compose v2 is missing") {
+		t.Errorf("RuntimeHint() = %q, must not demand Docker tooling from a Podman host", hint)
+	}
+}
+
+// TestRuntimeHint_LinuxDaemonStopped covers the Linux-non-WSL branch
 // that points the user at `systemctl start docker` instead of Docker
 // Desktop. Without this case, the launcher would show the macOS / WSL
 // "Start Docker Desktop" hint to a Kali / Debian / Arch user — wrong UX.
-func TestDockerHint_LinuxDaemonStopped(t *testing.T) {
+func TestRuntimeHint_LinuxDaemonStopped(t *testing.T) {
 	si := SystemInfo{
-		OS:              "linux",
-		DockerInstalled: true,
-		DockerRunning:   false,
-		IsWSL:           false,
+		OS:               "linux",
+		RuntimeName:      "docker",
+		RuntimeInstalled: true,
+		RuntimeRunning:   false,
+		IsWSL:            false,
 	}
-	hint := si.DockerHint()
+	hint := si.RuntimeHint()
 	if !contains(hint, "systemctl start docker") {
-		t.Errorf("DockerHint() = %q, want mention of `systemctl start docker` for native Linux", hint)
+		t.Errorf("RuntimeHint() = %q, want mention of `systemctl start docker` for native Linux", hint)
 	}
 }
 
-// TestDockerHint_WSLDaemonStopped covers the WSL-on-Windows branch
+// TestRuntimeHint_WSLDaemonStopped covers the WSL-on-Windows branch
 // where the right remediation is "Start Docker Desktop on Windows",
 // not `systemctl` (which won't work — WSL2 typically doesn't run
 // systemd, and Docker Desktop integration is the supported path).
-func TestDockerHint_WSLDaemonStopped(t *testing.T) {
+func TestRuntimeHint_WSLDaemonStopped(t *testing.T) {
 	si := SystemInfo{
-		OS:              "linux",
-		DockerInstalled: true,
-		DockerRunning:   false,
-		IsWSL:           true,
+		OS:               "linux",
+		RuntimeName:      "docker",
+		RuntimeInstalled: true,
+		RuntimeRunning:   false,
+		IsWSL:            true,
 	}
-	hint := si.DockerHint()
+	hint := si.RuntimeHint()
 	if contains(hint, "systemctl start docker") {
-		t.Errorf("DockerHint() = %q, must NOT suggest systemctl when running under WSL", hint)
+		t.Errorf("RuntimeHint() = %q, must NOT suggest systemctl when running under WSL", hint)
 	}
 	if !contains(hint, "Docker Desktop") {
-		t.Errorf("DockerHint() = %q, want mention of 'Docker Desktop' for WSL host", hint)
+		t.Errorf("RuntimeHint() = %q, want mention of 'Docker Desktop' for WSL host", hint)
 	}
 }
 
-// TestDockerHint_PerOSInstallURL verifies the install URL points at the
+// TestRuntimeHint_PodmanStopped points at `podman info`, not Docker.
+func TestRuntimeHint_PodmanStopped(t *testing.T) {
+	si := SystemInfo{OS: "linux", RuntimeName: "podman", RuntimeInstalled: true, RuntimeRunning: false}
+	hint := si.RuntimeHint()
+	if !contains(hint, "podman info") {
+		t.Errorf("RuntimeHint() = %q, want mention of `podman info`", hint)
+	}
+	if contains(hint, "Docker Desktop") || contains(hint, "systemctl start docker") {
+		t.Errorf("RuntimeHint() = %q, must not offer Docker remediation for Podman", hint)
+	}
+}
+
+// TestRuntimeHint_PerOSInstallURL verifies the install URL points at the
 // correct vendor docs per OS. A Windows user being told to install
 // Docker Engine (Linux package) is a UX failure that wastes ~10
 // minutes of operator time on first run.
-func TestDockerHint_PerOSInstallURL(t *testing.T) {
+func TestRuntimeHint_PerOSInstallURL(t *testing.T) {
 	cases := []struct {
 		os       string
 		wantPart string
 	}{
 		{"windows", "windows-install"},
 		{"darwin", "mac-install"},
-		{"linux", "engine/install"},
+		{"linux", "podman.io/docs/installation"},
 	}
 	for _, c := range cases {
-		hint := SystemInfo{OS: c.os}.DockerHint()
+		hint := SystemInfo{OS: c.os}.RuntimeHint()
 		if !contains(hint, c.wantPart) {
-			t.Errorf("OS=%s: DockerHint() = %q, want substring %q", c.os, hint, c.wantPart)
+			t.Errorf("OS=%s: RuntimeHint() = %q, want substring %q", c.os, hint, c.wantPart)
 		}
 	}
 }
 
-// TestDetect_ComposeAvailableWhenDockerInstalled checks the happy path
-// where both `docker info` and `docker compose version` succeed; the
-// existing TestDetectDockerFlags only exercises the failure branch.
-func TestDetect_ComposeAvailableWhenDockerInstalled(t *testing.T) {
-	origProbe := dockerProbe
-	defer func() { dockerProbe = origProbe }()
+// TestDetect_ComposeProbeOnlyRunsWithRuntime checks that the compose
+// probe is gated on a runtime being present; a missing runtime must not
+// trigger a stray compose invocation.
+func TestDetect_ComposeProbeOnlyRunsWithRuntime(t *testing.T) {
+	origDetect, origCompose := detectRuntime, composeProbe
+	defer func() { detectRuntime, composeProbe = origDetect, origCompose }()
 
-	dockerProbe = func(args ...string) bool { return true }
-	si := Detect()
-	// Detect() only sets compose/running flags when the `docker` binary
-	// is on PATH. On a runner without docker installed, these will be
-	// false regardless of the probe stub. Skip in that case rather than
-	// asserting an environment-dependent invariant.
-	if !si.DockerInstalled {
-		t.Skip("docker binary not on PATH for this runner")
+	probed := false
+	detectRuntime = func() (containerruntime.Runtime, error) {
+		return containerruntime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}, EngineBin: "docker"}, nil
 	}
-	if !si.DockerRunning {
-		t.Error("DockerRunning should be true when info probe returns true")
+	composeProbe = func(containerruntime.Runtime) bool { probed = true; return true }
+
+	si := Detect()
+	if !probed {
+		t.Fatal("compose provider was not probed for a detected runtime")
 	}
 	if !si.ComposeAvailable {
-		t.Error("ComposeAvailable should be true when compose probe returns true")
+		t.Error("ComposeAvailable should be true when the probe succeeds")
 	}
 }
 

@@ -121,13 +121,15 @@ func TestAllProfiles(t *testing.T) {
 	// ADR-0006 Sprint 2 expanded the catalog to cover every workload
 	// the launcher may need to tear down: cli + c2-sliver + ad +
 	// reversing; the standing openshell gateway joins so `down`/`stop`
-	// sweep it too = 5 profiles = 10 cli args (--profile NAME).
+	// sweep it too; time-window is opt-in but must be swept when an
+	// operator enabled it = 6 profiles = 12 cli args (--profile NAME).
 	expected := []string{
 		"--profile", "cli",
 		"--profile", "c2-sliver",
 		"--profile", "ad",
 		"--profile", "reversing",
 		"--profile", "openshell",
+		"--profile", "time-window",
 	}
 	if len(profiles) != len(expected) {
 		t.Fatalf("AllProfiles() len = %d, want %d", len(profiles), len(expected))
